@@ -2,17 +2,17 @@ use anchor_lang::prelude::*;
 
 /// Protocol singleton (`seeds = [b"config"]`).
 ///
-/// Account size = `8 + GlobalConfig::INIT_SPACE = 562` bytes.
+/// Account size = `8 + GlobalConfig::INIT_SPACE = 622` bytes.
 /// Byte offsets for client decoders:
-/// - `8..40`   `admin`
-/// - `40..72`  `pending_admin`
-/// - `72..104` `ops_treasury`
+/// - `8..40`    `admin`
+/// - `40..72`   `pending_admin`
+/// - `72..104`  `ops_treasury`
 /// - `104..136` `usdc_mint`
 /// - `136..168` `lp_vault`
 /// - `168..200` `fee_vault`
 /// - `200..232` `salt_mint`
 /// - `232..264` `motherlode_vault`
-/// - `264..424` 20 x `u64` config/accounting scalars (8 bytes each):
+/// - `264..440` 22 x `u64` config/accounting scalars:
 ///   - `264` `max_supply`
 ///   - `272` `emission_per_slot`
 ///   - `280` `round_slots`
@@ -30,30 +30,32 @@ use anchor_lang::prelude::*;
 ///   - `376` `max_price_age_secs`
 ///   - `384` `default_burn_bps`
 ///   - `392` `default_ops_bps`
-///   - `400` `lp_liquidity_usdc`
-///   - `408` `locked_payout_usdc`
-///   - `416` `last_emission_slot`
-/// - `424..432` `last_rolled_round` (`u64`)
-/// - `432..440` `last_jackpot_slot` (`u64`)
-/// - `440..448` `last_jackpot_amount` (`u64`)
-/// - `448..456` `motherlode_hits` (`u64`)
-/// - `456..464` `total_allocated_salt` (`u64`)
-/// - `464..472` `total_minted_salt` (`u64`)
-/// - `472..480` `total_burned_salt` (`u64`)
-/// - `480..488` `total_ops_salt` (`u64`)
-/// - `488..496` `motherlode_unminted_salt` (`u64`)
-/// - `496..504` `motherlode_vault_salt` (`u64`)
-/// - `504..520` `total_active_weight` (`u128`)
-/// - `520..536` `acc_emission_per_weight` (`u128`)
-/// - `536..552` `acc_ml_unminted_per_weight` (`u128`)
-/// - `552..568` `acc_ml_vault_per_weight` (`u128`)
-/// - `568..584` `total_volume_usdc` (`u128`)
-/// - `584..592` `total_trades` (`u64`)
-/// - `592..600` `total_liquidations` (`u64`)
-/// - `600..602` `min_leverage` (`u16`)
-/// - `602..604` `max_leverage` (`u16`)
-/// - `604`      `paused` (`bool`)
-/// - `605`      `bump` (`u8`)
+///   - `400` `motherlode_per_round`
+///   - `408` `refining_fee_bps`
+///   - `416` `lp_liquidity_usdc`
+///   - `424` `locked_payout_usdc`
+///   - `432` `last_emission_slot`
+/// - `440..448` `last_rolled_round` (`u64`)
+/// - `448..456` `last_jackpot_slot` (`u64`)
+/// - `456..464` `last_jackpot_amount` (`u64`)
+/// - `464..472` `motherlode_hits` (`u64`)
+/// - `472..480` `total_allocated_salt` (`u64`)
+/// - `480..488` `total_minted_salt` (`u64`)
+/// - `488..496` `total_burned_salt` (`u64`)
+/// - `496..504` `total_ops_salt` (`u64`)
+/// - `504..512` `motherlode_unminted_salt` (`u64`)
+/// - `512..520` `motherlode_vault_salt` (`u64`)
+/// - `520..536` `total_active_weight` (`u128`)
+/// - `536..552` `acc_emission_per_weight` (`u128`)
+/// - `552..568` `acc_ml_unminted_per_weight` (`u128`)
+/// - `568..584` `acc_ml_vault_per_weight` (`u128`)
+/// - `584..600` `total_volume_usdc` (`u128`)
+/// - `600..608` `total_trades` (`u64`)
+/// - `608..616` `total_liquidations` (`u64`)
+/// - `616..618` `min_leverage` (`u16`)
+/// - `618..620` `max_leverage` (`u16`)
+/// - `620`      `paused` (`bool`)
+/// - `621`      `bump` (`u8`)
 #[account]
 #[derive(InitSpace)]
 pub struct GlobalConfig {
@@ -83,6 +85,8 @@ pub struct GlobalConfig {
     pub max_price_age_secs: u64,
     pub default_burn_bps: u64,
     pub default_ops_bps: u64,
+    pub motherlode_per_round: u64,
+    pub refining_fee_bps: u64,
 
     pub lp_liquidity_usdc: u64,
     pub locked_payout_usdc: u64,
@@ -167,7 +171,7 @@ mod tests {
 
     #[test]
     fn account_sizes_match_client_decoders() {
-        assert_eq!(8 + GlobalConfig::INIT_SPACE, 606);
+        assert_eq!(8 + GlobalConfig::INIT_SPACE, 622);
         assert_eq!(8 + Market::INIT_SPACE, 73);
         assert_eq!(8 + Position::INIT_SPACE, 222);
     }

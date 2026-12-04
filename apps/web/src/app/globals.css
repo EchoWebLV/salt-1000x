@@ -138,6 +138,16 @@ dd { margin: 0; font-size: 15px; }
 
 .ghost { padding: var(--s2) var(--s3); font-size: 13px; font-weight: 600; background: var(--surface); border: 1px solid var(--ink); border-radius: var(--r); white-space: nowrap; }
 .ghost:disabled { border-color: var(--line); color: var(--muted); }
+.deposit-btn { padding: 6px 12px; font-size: 13px; font-weight: 800; background: var(--ink); color: var(--page); border: 0; border-radius: var(--r); white-space: nowrap; }
+.modal-bg { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.78); display: grid; place-items: center; padding: var(--s4); }
+.modal { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: var(--s4); display: grid; gap: var(--s3); }
+.bal3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2) var(--s3); margin: 0; }
+.bal3 div { display: grid; gap: 2px; }
+.amt { display: grid; grid-template-columns: 1.5fr repeat(4, auto); gap: var(--s2); }
+.amt input { width: 100%; min-width: 0; padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--r); background: var(--page); font-size: 15px; }
+.amt button { padding: var(--s2) var(--s3); font-size: 13px; font-weight: 600; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }
+.amt button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--page); }
+.lbl { font-size: 13px; font-weight: 600; }
 
 .tabs { display: grid; gap: var(--s3); align-content: start; }
 .tabbar { display: flex; gap: var(--s5); margin: calc(-1 * var(--s4)) calc(-1 * var(--s4)) 0; padding: 0 var(--s4); border-bottom: 1px solid var(--line); }

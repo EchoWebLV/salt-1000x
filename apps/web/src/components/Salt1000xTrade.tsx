@@ -1,7 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Connection, PublicKey, Transaction } from "@solana/web3.js";
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  Transaction,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import Mark from "./Mark";
 import TickChart, { type Level } from "./TickChart";
 import SaltMining, { type Miner1000xRow } from "./SaltMining";
@@ -17,9 +23,13 @@ import {
   MAINNET_USDC_MINT,
   PYTH_MARKETS,
   SALT_1000X_PROGRAM_ID,
+  type SerializedIx,
+  base64ToBytes,
   buildClaimSaltIx,
   buildClosePositionIx,
+  buildDepositLpIx,
   buildOpenPositionIx,
+  deserializeIx,
   getClientRpcUrl,
   withPriorityFee,
 } from "@/lib/salt-1000x-tx";
@@ -58,6 +68,8 @@ type OnChainState = {
   deployed: boolean;
   initialized: boolean;
   currentSlot: number;
+  currentRound: number;
+  roundSecondsLeft: number;
   programId: string;
   walletUsdc: number;
   walletSol: number;
@@ -67,6 +79,8 @@ type OnChainState = {
     motherlodeVault: string;
     maxSupplySalt: number;
     emissionPerMinSalt: number;
+    motherlodePerRoundSalt: number;
+    refiningFeeBps: number;
     jackpotOddsDenom: number;
     minHoldSlots: number;
     minMarginUsdc: number;
@@ -141,6 +155,11 @@ export default function Salt1000xTrade() {
 
   const [submitting, setSubmitting] = useState(false);
   const [claiming, setClaiming] = useState(false);
+  const [lpOpen, setLpOpen] = useState(false);
+  const [lpAmount, setLpAmount] = useState("100");
+  const [lpBusy, setLpBusy] = useState(false);
+  const [lpErr, setLpErr] = useState<string | null>(null);
+  const [roundSecLeft, setRoundSecLeft] = useState(59);
   const [msg, setMsg] = useState<{ text: string; warn: boolean } | null>(null);
   const [sig, setSig] = useState("");
   const [saltState, setSaltState] = useState<OnChainState | null>(null);
@@ -214,6 +233,28 @@ export default function Salt1000xTrade() {
     const id = setInterval(fetchSaltState, 5_000);
     return () => clearInterval(id);
   }, [fetchSaltState]);
+
+  useEffect(() => {
+    if (saltState?.roundSecondsLeft !== undefined) {
+      setRoundSecLeft(saltState.roundSecondsLeft);
+    }
+  }, [saltState?.roundSecondsLeft]);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setRoundSecLeft((s) => (s > 0 ? s - 1 : 59));
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!lpOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLpOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lpOpen]);
 
   useEffect(() => {
     if (lev > market.maxLeverage) setLev(market.maxLeverage);
@@ -292,17 +333,129 @@ export default function Salt1000xTrade() {
     liveOpenPositions[0] ??
     null;
 
-  async function resolvePythUpdateAccount(marketId: number): Promise<PublicKey> {
+  async function resolvePythPull(
+    marketId: number,
+    payer: PublicKey
+  ): Promise<{
+    pythPriceUpdate: PublicKey;
+    postIxs: TransactionInstruction[];
+    closeIxs: TransactionInstruction[];
+    extraSigners: Keypair[];
+  }> {
     const res = await fetch("/api/pyth/update-ix", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ marketId }),
+      body: JSON.stringify({ marketId, payer: payer.toBase58() }),
     });
-    const data = (await res.json()) as { pythPriceUpdate?: string; error?: string };
+    const data = (await res.json()) as {
+      pythPriceUpdate?: string;
+      postInstructions?: SerializedIx[];
+      closeInstructions?: SerializedIx[];
+      ephemeralSecretKeys?: string[];
+      error?: string;
+    };
     if (!res.ok || !data.pythPriceUpdate) {
-      throw new Error(data.error || "Failed to fetch Pyth oracle account");
+      throw new Error(data.error || "Failed to fetch Pyth oracle update");
     }
-    return new PublicKey(data.pythPriceUpdate);
+    return {
+      pythPriceUpdate: new PublicKey(data.pythPriceUpdate),
+      postIxs: (data.postInstructions ?? []).map(deserializeIx),
+      closeIxs: (data.closeInstructions ?? []).map(deserializeIx),
+      extraSigners: (data.ephemeralSecretKeys ?? []).map((b64) =>
+        Keypair.fromSecretKey(base64ToBytes(b64))
+      ),
+    };
+  }
+
+  async function executeWithPythPull(
+    marketId: number,
+    buildTradeIx: (pythPriceUpdate: PublicKey) => TransactionInstruction
+  ): Promise<string> {
+    const payer = wallet.publicKey!;
+    const { pythPriceUpdate, postIxs, closeIxs, extraSigners } =
+      await resolvePythPull(marketId, payer);
+    const tradeIx = buildTradeIx(pythPriceUpdate);
+
+    if (postIxs.length === 0) {
+      return wallet.signAndSendTransaction(
+        withPriorityFee(new Transaction().add(tradeIx)),
+        connection
+      );
+    }
+
+    const combined = withPriorityFee(
+      new Transaction().add(...postIxs, tradeIx, ...closeIxs),
+      450_000
+    );
+    combined.feePayer = payer;
+    combined.recentBlockhash = "11111111111111111111111111111111";
+    const fitsAtomic = combined.serializeMessage().length <= 1150;
+
+    if (fitsAtomic) {
+      const atomicTx = withPriorityFee(
+        new Transaction().add(...postIxs, tradeIx, ...closeIxs),
+        450_000
+      );
+      return wallet.signAndSendTransaction(atomicTx, connection, extraSigners);
+    }
+
+    // Two-step fallback if Hermes VAA exceeds single legacy packet size
+    const postTx = withPriorityFee(new Transaction().add(...postIxs), 250_000);
+    await wallet.signAndSendTransaction(postTx, connection, extraSigners);
+    const tradeTx = withPriorityFee(
+      new Transaction().add(tradeIx, ...closeIxs),
+      350_000
+    );
+    return wallet.signAndSendTransaction(tradeTx, connection);
+  }
+
+  async function handleSeedLp() {
+    if (!wallet.publicKey || !saltState?.config) {
+      setLpErr("Connect wallet first.");
+      return;
+    }
+    const amt = Number(lpAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setLpErr("Enter a positive USDC amount.");
+      return;
+    }
+    if (amt > saltState.walletUsdc + 1e-6) {
+      setLpErr(
+        `Insufficient wallet USDC ($${saltState.walletUsdc.toFixed(2)} available).`
+      );
+      return;
+    }
+
+    setLpBusy(true);
+    setLpErr(null);
+    setMsg(null);
+    setSig("");
+    try {
+      const usdcMint = new PublicKey(saltState.config.usdcMint || MAINNET_USDC_MINT);
+      const ix = buildDepositLpIx({
+        depositor: wallet.publicKey,
+        usdcMint,
+        amountUsdcRaw: BigInt(Math.round(amt * 1_000_000)),
+      });
+      const txid = await wallet.signAndSendTransaction(
+        withPriorityFee(new Transaction().add(ix), 150_000),
+        connection
+      );
+      setSig(txid);
+      setMsg({ text: `Seeded LP vault with $${amt.toFixed(2)} USDC!`, warn: false });
+      setLiveFeed((f) => [
+        { text: `Seeded LP vault +$${amt.toFixed(2)} USDC`, txSig: txid },
+        ...f.slice(0, 7),
+      ]);
+      setLpOpen(false);
+      await fetchSaltState();
+    } catch (e) {
+      const text = e instanceof Error ? e.message : "LP deposit failed.";
+      setLpErr(text);
+      setMsg({ text, warn: true });
+    } finally {
+      setLpBusy(false);
+    }
   }
 
   async function handleLiveOpen() {
@@ -333,7 +486,7 @@ export default function Salt1000xTrade() {
     }
     if (netMargin + maxProfitUsd > saltState.config.availableLpUsdc) {
       setMsg({
-        text: `LP vault liquidity ($${saltState.config.availableLpUsdc.toFixed(2)}) below max payout ($${(netMargin + maxProfitUsd).toFixed(2)}).`,
+        text: `LP vault liquidity ($${saltState.config.availableLpUsdc.toFixed(2)}) below max payout ($${(netMargin + maxProfitUsd).toFixed(2)}). Click + Seed LP at top.`,
         warn: true,
       });
       return;
@@ -343,20 +496,17 @@ export default function Salt1000xTrade() {
     setMsg(null);
     setSig("");
     try {
-      const pythPk = await resolvePythUpdateAccount(market.id);
       const usdcMint = new PublicKey(saltState.config.usdcMint || MAINNET_USDC_MINT);
-      const ix = buildOpenPositionIx({
-        owner: wallet.publicKey,
-        usdcMint,
-        marketId: market.id,
-        isLong: side === "long",
-        marginUsdcRaw: BigInt(Math.round(margin * 1_000_000)),
-        leverage: lev,
-        pythPriceUpdate: pythPk,
-      });
-      const txid = await wallet.signAndSendTransaction(
-        withPriorityFee(new Transaction().add(ix)),
-        connection
+      const txid = await executeWithPythPull(market.id, (pythPk) =>
+        buildOpenPositionIx({
+          owner: wallet.publicKey!,
+          usdcMint,
+          marketId: market.id,
+          isLong: side === "long",
+          marginUsdcRaw: BigInt(Math.round(margin * 1_000_000)),
+          leverage: lev,
+          pythPriceUpdate: pythPk,
+        })
       );
       setSig(txid);
       setMsg({
@@ -384,17 +534,14 @@ export default function Salt1000xTrade() {
     setMsg(null);
     setSig("");
     try {
-      const pythPk = await resolvePythUpdateAccount(marketId);
       const usdcMint = new PublicKey(saltState.config.usdcMint || MAINNET_USDC_MINT);
-      const ix = buildClosePositionIx({
-        owner: wallet.publicKey,
-        usdcMint,
-        marketId,
-        pythPriceUpdate: pythPk,
-      });
-      const txid = await wallet.signAndSendTransaction(
-        withPriorityFee(new Transaction().add(ix)),
-        connection
+      const txid = await executeWithPythPull(marketId, (pythPk) =>
+        buildClosePositionIx({
+          owner: wallet.publicKey!,
+          usdcMint,
+          marketId,
+          pythPriceUpdate: pythPk,
+        })
       );
       setSig(txid);
       setMsg({ text: "Position closed & $SALT settled.", warn: false });
@@ -570,6 +717,16 @@ export default function Salt1000xTrade() {
               <span className="num">
                 ${(saltState?.walletUsdc ?? 0).toFixed(2)} USDC
               </span>
+              <button
+                type="button"
+                className="deposit-btn"
+                onClick={() => {
+                  setLpErr(null);
+                  setLpOpen(true);
+                }}
+              >
+                + Seed LP
+              </button>
               <span className="muted num">
                 {(saltState?.walletSol ?? 0).toFixed(3)} SOL
               </span>
@@ -959,6 +1116,8 @@ export default function Salt1000xTrade() {
           you={wallet.publicKey?.toBase58()}
           mode={mode}
           onChainInitialized={Boolean(saltState?.initialized)}
+          currentRound={saltState?.currentRound ?? 0}
+          roundSecondsLeft={roundSecLeft}
           miners={saltState?.miners ?? []}
           active={mode === "live" ? Boolean(activeLivePos) : Boolean(simPos)}
           holdSec={holdSec}
@@ -976,6 +1135,10 @@ export default function Salt1000xTrade() {
               ? saltState?.config?.motherlodeSalt ?? 0
               : simMotherlode
           }
+          motherlodePerRoundSalt={
+            saltState?.config?.motherlodePerRoundSalt ?? 0.2
+          }
+          refiningFeeBps={saltState?.config?.refiningFeeBps ?? 1000}
           jackpotOddsDenom={
             saltState?.config?.jackpotOddsDenom ?? SIM_JACKPOT_ODDS
           }
@@ -1000,6 +1163,87 @@ export default function Salt1000xTrade() {
           onClaim={mode === "live" ? () => void handleLiveClaim() : handleSimClaim}
         />
       </aside>
+
+      {lpOpen && wallet.publicKey && (
+        <div
+          className="modal-bg"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Seed LP Vault"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLpOpen(false);
+          }}
+        >
+          <div className="modal">
+            <div className="row">
+              <h2>Seed 1000x LP Vault</h2>
+              <button
+                type="button"
+                className="link"
+                onClick={() => setLpOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <dl className="bal3">
+              <div>
+                <dt>Wallet USDC</dt>
+                <dd className="num">
+                  ${(saltState?.walletUsdc ?? 0).toFixed(2)}
+                </dd>
+              </div>
+              <div>
+                <dt>LP Vault</dt>
+                <dd className="num">
+                  ${(saltState?.config?.availableLpUsdc ?? 0).toFixed(2)}
+                </dd>
+              </div>
+              <div>
+                <dt>Wallet SOL</dt>
+                <dd className="num">
+                  {(saltState?.walletSol ?? 0).toFixed(3)}
+                </dd>
+              </div>
+            </dl>
+            <label className="lbl" htmlFor="seed-lp-amt">
+              Amount to seed, USDC
+            </label>
+            <div className="amt">
+              <input
+                id="seed-lp-amt"
+                type="number"
+                min="1"
+                step="any"
+                value={lpAmount}
+                onChange={(e) => setLpAmount(e.target.value)}
+              />
+              {[25, 50, 100, 250].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  aria-pressed={Number(lpAmount) === v}
+                  onClick={() => setLpAmount(String(v))}
+                >
+                  ${v}
+                </button>
+              ))}
+            </div>
+            <p className="fine">
+              LP vault covers 10x max payouts (e.g. $110 LP covers $10 bets at
+              up to 1000x leverage). Keeps losses &amp; liquidation margin.
+            </p>
+            <button
+              type="button"
+              className="go long"
+              disabled={lpBusy || (saltState?.walletUsdc ?? 0) <= 0}
+              onClick={() => void handleSeedLp()}
+            >
+              {lpBusy ? "Sign in wallet…" : `Seed $${lpAmount || 0} USDC to LP`}
+            </button>
+            {lpErr && <div className="note warn">{lpErr}</div>}
+          </div>
+        </div>
+      )}
     </main>
   );
 }

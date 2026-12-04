@@ -77,8 +77,37 @@ const POSITION_SEED = enc.encode("position");
 // sha256("global:<ix>")[0..8]
 const OPEN_POSITION_DISC = new Uint8Array([135, 128, 47, 77, 15, 152, 240, 49]);
 const CLOSE_POSITION_DISC = new Uint8Array([123, 134, 81, 0, 49, 68, 98, 98]);
-const CLAIM_SALT_DISC = new Uint8Array([42, 43, 108, 224, 139, 179, 250, 204]);
-const ROLL_MOTHERLODE_DISC = new Uint8Array([142, 92, 165, 113, 141, 220, 227, 45]);
+const CLAIM_SALT_DISC = new Uint8Array([191, 54, 68, 197, 172, 6, 128, 142]);
+const ROLL_MOTHERLODE_DISC = new Uint8Array([235, 18, 58, 147, 235, 169, 67, 242]);
+const DEPOSIT_LP_DISC = new Uint8Array([83, 107, 16, 26, 26, 20, 130, 56]);
+
+export interface SerializedIx {
+  programId: string;
+  keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+  dataBase64: string;
+}
+
+export function deserializeIx(ix: SerializedIx): TransactionInstruction {
+  const bin = atob(ix.dataBase64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TransactionInstruction({
+    programId: new PublicKey(ix.programId),
+    keys: ix.keys.map((k) => ({
+      pubkey: new PublicKey(k.pubkey),
+      isSigner: k.isSigner,
+      isWritable: k.isWritable,
+    })),
+    data: bytes as unknown as Buffer,
+  });
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
 function concatBytes(...chunks: Uint8Array[]): Buffer {
   const total = chunks.reduce((s, c) => s + c.length, 0);
@@ -146,6 +175,27 @@ export function withPriorityFee(
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports })
   );
   return tx;
+}
+
+export function buildDepositLpIx(params: {
+  depositor: PublicKey;
+  usdcMint: PublicKey;
+  amountUsdcRaw: bigint;
+}): TransactionInstruction {
+  const { configPda, lpVaultPda } = derive1000xPdas(params.depositor, 0);
+  const depositorUsdcAta = deriveAta(params.depositor, params.usdcMint);
+  return new TransactionInstruction({
+    programId: SALT_1000X_PROGRAM_ID,
+    keys: [
+      { pubkey: params.depositor, isSigner: true, isWritable: true },
+      { pubkey: configPda, isSigner: false, isWritable: true },
+      { pubkey: params.usdcMint, isSigner: false, isWritable: false },
+      { pubkey: lpVaultPda, isSigner: false, isWritable: true },
+      { pubkey: depositorUsdcAta, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes(DEPOSIT_LP_DISC, u64Le(params.amountUsdcRaw)),
+  });
 }
 
 export function buildOpenPositionIx(params: {

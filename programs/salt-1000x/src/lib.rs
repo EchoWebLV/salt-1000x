@@ -105,6 +105,8 @@ pub mod salt_1000x {
         cfg.max_price_age_secs = 30;
         cfg.default_burn_bps = 5_000; // 50% buyback burned forever
         cfg.default_ops_bps = 1_000; // 10% ops; 40% -> Motherlode vault
+        cfg.motherlode_per_round = 200_000; // +0.2 SALT added to Motherlode every 1-min round
+        cfg.refining_fee_bps = 1_000; // 10% ORE v3 refining fee on claim -> Motherlode
 
         cfg.lp_liquidity_usdc = 0;
         cfg.locked_payout_usdc = 0;
@@ -163,16 +165,16 @@ pub mod salt_1000x {
         Ok(())
     }
 
-    /// Seeds USDC into the counter-party LP vault.
-    pub fn deposit_lp(ctx: Context<LpManage>, amount_usdc: u64) -> Result<()> {
+    /// Seeds USDC into the counter-party LP vault (permissionless so anyone can fund LP).
+    pub fn deposit_lp(ctx: Context<DepositLp>, amount_usdc: u64) -> Result<()> {
         require!(amount_usdc > 0, SaltError::InvalidMargin);
         token::transfer(
             CpiContext::new(
                 ctx.accounts.token_program.to_account_info(),
                 Transfer {
-                    from: ctx.accounts.admin_usdc_ata.to_account_info(),
+                    from: ctx.accounts.depositor_usdc_ata.to_account_info(),
                     to: ctx.accounts.lp_vault.to_account_info(),
-                    authority: ctx.accounts.admin.to_account_info(),
+                    authority: ctx.accounts.depositor.to_account_info(),
                 },
             ),
             amount_usdc,
@@ -185,8 +187,8 @@ pub mod salt_1000x {
         Ok(())
     }
 
-    /// Withdraws unlocked USDC from the LP vault.
-    pub fn withdraw_lp(ctx: Context<LpManage>, amount_usdc: u64) -> Result<()> {
+    /// Withdraws unlocked USDC from the LP vault (admin-only).
+    pub fn withdraw_lp(ctx: Context<WithdrawLp>, amount_usdc: u64) -> Result<()> {
         require!(amount_usdc > 0, SaltError::InvalidMargin);
         let cfg = &mut ctx.accounts.config;
         let available = cfg
@@ -586,25 +588,37 @@ pub mod salt_1000x {
         let vault_payout = pos
             .unclaimed_vault_salt
             .min(ctx.accounts.motherlode_vault.amount);
-        let total_payout = mint_payout
+        let gross_total = mint_payout
             .checked_add(vault_payout)
             .ok_or(SaltError::MathOverflow)?;
-        require!(total_payout > 0, SaltError::NothingToClaim);
+        require!(gross_total > 0, SaltError::NothingToClaim);
+
+        // ORE v3 10% refining fee on claim -> redirected into Motherlode for active miners
+        let mint_fee = scale_u64(mint_payout, cfg.refining_fee_bps, BPS_DENOM as u64);
+        let mint_net = mint_payout.saturating_sub(mint_fee);
+        let vault_fee = scale_u64(vault_payout, cfg.refining_fee_bps, BPS_DENOM as u64);
+        let vault_net = vault_payout.saturating_sub(vault_fee);
+        let net_total = mint_net
+            .checked_add(vault_net)
+            .ok_or(SaltError::MathOverflow)?;
+        require!(net_total > 0, SaltError::NothingToClaim);
 
         let next_minted = cfg
             .total_minted_salt
-            .checked_add(mint_payout)
+            .checked_add(mint_net)
             .ok_or(SaltError::MathOverflow)?;
         require!(next_minted <= cfg.max_supply, SaltError::SupplyCapReached);
 
         pos.unclaimed_mint_salt = 0;
         pos.unclaimed_vault_salt = pos.unclaimed_vault_salt.saturating_sub(vault_payout);
-        pos.total_claimed_salt = pos.total_claimed_salt.saturating_add(total_payout);
+        pos.total_claimed_salt = pos.total_claimed_salt.saturating_add(net_total);
         cfg.total_minted_salt = next_minted;
+        cfg.motherlode_unminted_salt = cfg.motherlode_unminted_salt.saturating_add(mint_fee);
+        cfg.motherlode_vault_salt = cfg.motherlode_vault_salt.saturating_add(vault_fee);
 
         let signer_seeds: &[&[&[u8]]] = &[&[CONFIG_SEED, &[cfg.bump]]];
 
-        if mint_payout > 0 {
+        if mint_net > 0 {
             token::mint_to(
                 CpiContext::new_with_signer(
                     ctx.accounts.token_program.to_account_info(),
@@ -615,11 +629,11 @@ pub mod salt_1000x {
                     },
                     signer_seeds,
                 ),
-                mint_payout,
+                mint_net,
             )?;
         }
 
-        if vault_payout > 0 {
+        if vault_net > 0 {
             token::transfer(
                 CpiContext::new_with_signer(
                     ctx.accounts.token_program.to_account_info(),
@@ -630,7 +644,7 @@ pub mod salt_1000x {
                     },
                     signer_seeds,
                 ),
-                vault_payout,
+                vault_net,
             )?;
         }
 
@@ -905,7 +919,31 @@ pub struct InitMarket<'info> {
 }
 
 #[derive(Accounts)]
-pub struct LpManage<'info> {
+pub struct DepositLp<'info> {
+    #[account(mut)]
+    pub depositor: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [CONFIG_SEED],
+        bump = config.bump,
+        has_one = lp_vault @ SaltError::InvalidVault,
+        has_one = usdc_mint @ SaltError::InvalidUsdcMint,
+    )]
+    pub config: Box<Account<'info, GlobalConfig>>,
+    pub usdc_mint: Box<Account<'info, Mint>>,
+    #[account(mut)]
+    pub lp_vault: Box<Account<'info, TokenAccount>>,
+    #[account(
+        mut,
+        token::mint = usdc_mint,
+        token::authority = depositor,
+    )]
+    pub depositor_usdc_ata: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct WithdrawLp<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
     #[account(
@@ -1298,7 +1336,22 @@ pub(crate) fn update_global_accumulators(
     let current_round = current_slot / round_slots;
     if current_round > cfg.last_rolled_round {
         if let Some(hash) = slot_hash {
+            let elapsed_rounds = (current_round - cfg.last_rolled_round).min(60);
             cfg.last_rolled_round = current_round;
+
+            // ORE v3: +0.2 SALT added to Motherlode every active 1-min round
+            if cfg.total_active_weight > 0 && cfg.motherlode_per_round > 0 {
+                let remaining_cap = cfg.max_supply.saturating_sub(cfg.total_allocated_salt);
+                let ml_add =
+                    u64::try_from((elapsed_rounds as u128).saturating_mul(cfg.motherlode_per_round as u128))
+                        .unwrap_or(u64::MAX)
+                        .min(remaining_cap);
+                if ml_add > 0 {
+                    cfg.motherlode_unminted_salt = cfg.motherlode_unminted_salt.saturating_add(ml_add);
+                    cfg.total_allocated_salt = cfg.total_allocated_salt.saturating_add(ml_add);
+                }
+            }
+
             if cfg.total_active_weight > 0
                 && (cfg.motherlode_unminted_salt > 0 || cfg.motherlode_vault_salt > 0)
                 && is_motherlode_hit(
@@ -1455,4 +1508,94 @@ fn clear_open_position_fields(pos: &mut Position) {
     pos.emission_debt = 0;
     pos.ml_unminted_debt = 0;
     pos.ml_vault_debt = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_cfg() -> GlobalConfig {
+        GlobalConfig {
+            admin: Pubkey::default(),
+            pending_admin: Pubkey::default(),
+            ops_treasury: Pubkey::default(),
+            usdc_mint: Pubkey::default(),
+            lp_vault: Pubkey::default(),
+            fee_vault: Pubkey::default(),
+            salt_mint: Pubkey::default(),
+            motherlode_vault: Pubkey::default(),
+            max_supply: 3_000_000_000_000,
+            emission_per_slot: 6_667,
+            round_slots: 150,
+            jackpot_odds_denom: 250,
+            min_hold_slots: 150,
+            early_close_forfeit_bps: 5_000,
+            max_oi_boost_bps: MAX_SAFE_OI_BOOST_BPS,
+            open_fee_margin_bps: 200,
+            profit_fee_bps: 1_000,
+            liq_fee_bps: 2_000,
+            liq_bounty_bps: 500,
+            min_margin_usdc: 1_000_000,
+            max_margin_usdc: 50_000_000,
+            max_profit_mult_bps: 100_000,
+            max_price_age_secs: 30,
+            default_burn_bps: 5_000,
+            default_ops_bps: 1_000,
+            motherlode_per_round: 200_000,
+            refining_fee_bps: 1_000,
+            lp_liquidity_usdc: 0,
+            locked_payout_usdc: 0,
+            last_emission_slot: 150,
+            last_rolled_round: 1,
+            last_jackpot_slot: 0,
+            last_jackpot_amount: 0,
+            motherlode_hits: 0,
+            total_allocated_salt: 0,
+            total_minted_salt: 0,
+            total_burned_salt: 0,
+            total_ops_salt: 0,
+            motherlode_unminted_salt: 0,
+            motherlode_vault_salt: 0,
+            total_active_weight: 0,
+            acc_emission_per_weight: 0,
+            acc_ml_unminted_per_weight: 0,
+            acc_ml_vault_per_weight: 0,
+            total_volume_usdc: 0,
+            total_trades: 0,
+            total_liquidations: 0,
+            min_leverage: 10,
+            max_leverage: 1_000,
+            paused: false,
+            bump: 255,
+        }
+    }
+
+    #[test]
+    fn ore_round_adds_motherlode_only_when_active() {
+        let mut cfg = mock_cfg();
+        // Use a hash that does not trigger hit on round 4
+        let hash = [42u8; 32];
+        assert!(!is_motherlode_hit(&hash, 4, 0, 250));
+
+        // Idle (total_active_weight == 0): Motherlode does not inflate
+        update_global_accumulators(&mut cfg, 300, Some(hash));
+        assert_eq!(cfg.last_rolled_round, 2);
+        assert_eq!(cfg.motherlode_unminted_salt, 0);
+
+        // Active miner joins: 2 elapsed rounds -> +0.4 SALT to Motherlode
+        cfg.total_active_weight = 1_000_000_000;
+        update_global_accumulators(&mut cfg, 600, Some(hash));
+        assert_eq!(cfg.last_rolled_round, 4);
+        assert_eq!(cfg.motherlode_unminted_salt, 400_000);
+        assert!(cfg.acc_emission_per_weight > 0);
+    }
+
+    #[test]
+    fn ore_refining_fee_keeps_10_pct_in_motherlode() {
+        let payout = 10_000_000u64; // 10 SALT
+        let fee = scale_u64(payout, 1_000, BPS_DENOM as u64);
+        let net = payout - fee;
+        assert_eq!(fee, 1_000_000); // 1 SALT -> Motherlode
+        assert_eq!(net, 9_000_000); // 9 SALT minted
+    }
 }

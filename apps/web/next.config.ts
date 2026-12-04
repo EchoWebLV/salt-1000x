@@ -17,6 +17,11 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  serverExternalPackages: [
+    "@coral-xyz/anchor",
+    "@pythnetwork/price-service-sdk",
+    "@pythnetwork/pyth-solana-receiver",
+  ],
   outputFileTracingRoot: path.resolve(__dirname),
   async headers() {
     return [

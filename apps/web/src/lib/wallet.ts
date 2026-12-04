@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Connection, PublicKey, Transaction } from "@solana/web3.js";
+import { Connection, PublicKey, type Signer, Transaction } from "@solana/web3.js";
 import { confirmSignatureHttp } from "./salt-1000x-tx";
 
 export type WalletProviderId = "solflare" | "phantom" | "backpack";
@@ -364,7 +364,11 @@ export function useSolanaWallet() {
   );
 
   const signAndSendTransaction = useCallback(
-    async (tx: Transaction, connection: Connection): Promise<string> => {
+    async (
+      tx: Transaction,
+      connection: Connection,
+      extraSigners?: Signer[]
+    ): Promise<string> => {
       if (!walletId || !publicKey) {
         throw new Error("Connect Solflare, Phantom, or Backpack first");
       }
@@ -372,6 +376,9 @@ export function useSolanaWallet() {
       const latest = await connection.getLatestBlockhash("confirmed");
       tx.feePayer = publicKey;
       tx.recentBlockhash = latest.blockhash;
+      if (extraSigners && extraSigners.length > 0) {
+        tx.partialSign(...extraSigners);
+      }
 
       let signature: string;
 

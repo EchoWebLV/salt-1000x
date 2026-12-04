@@ -22,6 +22,8 @@ export default function SaltMining({
   you,
   mode,
   onChainInitialized,
+  currentRound,
+  roundSecondsLeft,
   miners,
   active,
   holdSec,
@@ -33,6 +35,8 @@ export default function SaltMining({
   unclaimedSalt,
   claimedSalt,
   motherlodeSalt,
+  motherlodePerRoundSalt,
+  refiningFeeBps,
   jackpotOddsDenom,
   motherlodeHits,
   lastJackpotAmount,
@@ -47,6 +51,8 @@ export default function SaltMining({
   you?: string;
   mode: "live" | "sim";
   onChainInitialized: boolean;
+  currentRound: number;
+  roundSecondsLeft: number;
   miners: Miner1000xRow[];
   active: boolean;
   holdSec: number;
@@ -58,6 +64,8 @@ export default function SaltMining({
   unclaimedSalt: number;
   claimedSalt: number;
   motherlodeSalt: number;
+  motherlodePerRoundSalt: number;
+  refiningFeeBps: number;
   jackpotOddsDenom: number;
   motherlodeHits: number;
   lastJackpotAmount: number;
@@ -70,30 +78,37 @@ export default function SaltMining({
   onClaim: () => void;
 }) {
   const me = you ?? "Cm34u8TfWq2XnHd5LrVb7KsmMxr";
-  const vestPct = active ? Math.min(100, (holdSec / minHoldSec) * 100) : 0;
+  const roundPct = Math.min(100, Math.max(0, ((60 - roundSecondsLeft) / 60) * 100));
   const vested = active && holdSec >= minHoldSec;
+  const secStr = String(Math.max(0, Math.min(59, roundSecondsLeft))).padStart(2, "0");
 
   return (
     <>
-      <section className="round" aria-label="SALT mining">
+      <section className="round" aria-label="ORE-style Round Mining">
         <div className="row">
-          <h2>{active ? "Mining active" : "Flat · ready"}</h2>
+          <h2>Round #{currentRound.toLocaleString("en-US")}</h2>
           <span className="num">
-            {active ? `${ratePerHr.toFixed(2)}/hr` : "0.00/hr"}
+            00:{secStr} · {emissionPerMinSalt.toFixed(1)} SALT/m
           </span>
         </div>
 
-        <div className="bar" aria-hidden>
-          <span style={{ width: `${vestPct}%` }} />
+        <div className="bar" aria-hidden title="1-minute ORE round progress">
+          <span style={{ width: `${roundPct}%` }} />
         </div>
 
         <dl className="sum">
+          <div>
+            <dt>Status / Your rate</dt>
+            <dd className="num">
+              {active ? `${ratePerHr.toFixed(2)} SALT/hr` : "Flat"}
+            </dd>
+          </div>
           <div>
             <dt>Round pending</dt>
             <dd className="num">{pendingSalt.toFixed(4)} SALT</dd>
           </div>
           <div>
-            <dt>Unclaimed vested</dt>
+            <dt>Unclaimed ({100 - Math.round(refiningFeeBps / 100)}% refined)</dt>
             <dd className="num">{unclaimedSalt.toFixed(4)} SALT</dd>
           </div>
           <div>
@@ -115,7 +130,7 @@ export default function SaltMining({
           disabled={!canClaim || syncing}
           onClick={onClaim}
         >
-          {syncing ? "Claiming…" : "Claim SALT"}
+          {syncing ? "Claiming…" : `Claim SALT (-${Math.round(refiningFeeBps / 100)}% to ML)`}
         </button>
 
         {mode === "live" && onChainInitialized ? (
@@ -142,13 +157,13 @@ export default function SaltMining({
             </ul>
           ) : (
             <p className="fine">
-              No active miners on-chain yet. Open 10x–1000x to be miner #1.
+              No active miners this round yet. Open 10x–1000x to split{" "}
+              {emissionPerMinSalt.toFixed(1)} SALT/min.
             </p>
           )
         ) : mode === "live" ? (
           <p className="fine">
-            Contract built &amp; ready for Mainnet init. Switch to Sim to test
-            1000x liquidations &amp; Motherlode right now.
+            Contract deploying — switch to Sim or refresh in a moment.
           </p>
         ) : (
           <ul className="miners">
@@ -182,7 +197,9 @@ export default function SaltMining({
       <section aria-label="Motherlode">
         <div className="row">
           <h2>Motherlode</h2>
-          <span className="fine num">1 in {jackpotOddsDenom} / min</span>
+          <span className="fine num">
+            +{motherlodePerRoundSalt.toFixed(1)}/min · 1 in {jackpotOddsDenom}
+          </span>
         </div>
         <p className="num big">
           {motherlodeSalt.toLocaleString("en-US", {
@@ -211,36 +228,39 @@ export default function SaltMining({
           </div>
         </dl>
         <p className="fine">
-          1-in-{jackpotOddsDenom} chance every minute to blast 100% of the
-          Motherlode to active miners. Get liquidated and keep 100%.
+          ORE v3 rules: +{motherlodePerRoundSalt.toFixed(1)} SALT added every
+          1-min round + {Math.round(refiningFeeBps / 100)}% claim refining tax.
+          1-in-{jackpotOddsDenom} blasts 100% to active miners!
         </p>
       </section>
 
       <section aria-label="Rules">
         <div className="row">
           <h2>Rules</h2>
-          <span className="fine">0% premine · Pyth L1</span>
+          <span className="fine">0% premine · ORE v3</span>
         </div>
         <dl className="sum">
+          <div>
+            <dt>Round emission</dt>
+            <dd className="num">
+              {emissionPerMinSalt.toFixed(1)} SALT + {motherlodePerRoundSalt.toFixed(1)} ML / min
+            </dd>
+          </div>
           <div>
             <dt>Leverage boost</dt>
             <dd className="num">10x (1x) → 1000x (5x)</dd>
           </div>
           <div>
-            <dt>Global emission</dt>
-            <dd className="num">{emissionPerMinSalt.toFixed(1)} SALT/min</dd>
+            <dt>Claim refining tax</dt>
+            <dd className="num">{Math.round(refiningFeeBps / 100)}% → Motherlode</dd>
           </div>
           <div>
             <dt>Early close (&lt;{minHoldSec}s)</dt>
-            <dd className="num down">50% to Motherlode</dd>
+            <dd className="num down">50% → Motherlode</dd>
           </div>
           <div>
             <dt>Liquidated</dt>
             <dd className="num up">Keep 100% SALT</dd>
-          </div>
-          <div>
-            <dt>Fee buyback split</dt>
-            <dd className="num up">50% burn · 40% ML · 10% ops</dd>
           </div>
         </dl>
       </section>

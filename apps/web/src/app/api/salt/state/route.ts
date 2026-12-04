@@ -14,10 +14,10 @@ export const dynamic = "force-dynamic";
 
 const SALT_DECIMALS = 1_000_000;
 const USDC_DECIMALS = 1_000_000;
-const GLOBAL_CONFIG_SIZE = 606;
+const GLOBAL_CONFIG_SIZE = 622;
 const MARKET_SIZE = 73;
 const POSITION_SIZE = 222;
-const CACHE_TTL_MS = 4_000;
+const CACHE_TTL_MS = 3_000;
 
 function readU64(buf: Buffer, off: number): bigint {
   return buf.readBigUInt64LE(off);
@@ -34,10 +34,14 @@ function readU128(buf: Buffer, off: number): bigint {
 function decodeConfig(data: Buffer) {
   if (data.length < GLOBAL_CONFIG_SIZE) return null;
   const emissionPerSlot = Number(readU64(data, 272));
-  const lpLiquidityUsdc = Number(readU64(data, 400)) / USDC_DECIMALS;
-  const lockedPayoutUsdc = Number(readU64(data, 408)) / USDC_DECIMALS;
-  const motherlodeUnminted = Number(readU64(data, 488)) / SALT_DECIMALS;
-  const motherlodeVault = Number(readU64(data, 496)) / SALT_DECIMALS;
+  const roundSlots = Number(readU64(data, 280));
+  const motherlodePerRoundSalt = Number(readU64(data, 400)) / SALT_DECIMALS;
+  const refiningFeeBps = Number(readU64(data, 408));
+  const lpLiquidityUsdc = Number(readU64(data, 416)) / USDC_DECIMALS;
+  const lockedPayoutUsdc = Number(readU64(data, 424)) / USDC_DECIMALS;
+  const motherlodeUnminted = Number(readU64(data, 504)) / SALT_DECIMALS;
+  const motherlodeVault = Number(readU64(data, 512)) / SALT_DECIMALS;
+
   return {
     admin: new PublicKey(data.subarray(8, 40)).toBase58(),
     opsTreasury: new PublicKey(data.subarray(72, 104)).toBase58(),
@@ -48,26 +52,29 @@ function decodeConfig(data: Buffer) {
     motherlodeVault: new PublicKey(data.subarray(232, 264)).toBase58(),
     maxSupplySalt: Number(readU64(data, 264)) / SALT_DECIMALS,
     emissionPerMinSalt: (emissionPerSlot * 150) / SALT_DECIMALS,
-    roundSlots: Number(readU64(data, 280)),
+    roundSlots,
     jackpotOddsDenom: Number(readU64(data, 288)),
     minHoldSlots: Number(readU64(data, 296)),
     minMarginUsdc: Number(readU64(data, 352)) / USDC_DECIMALS,
     maxMarginUsdc: Number(readU64(data, 360)) / USDC_DECIMALS,
+    motherlodePerRoundSalt,
+    refiningFeeBps,
     lpLiquidityUsdc,
     lockedPayoutUsdc,
     availableLpUsdc: Math.max(0, lpLiquidityUsdc - lockedPayoutUsdc),
-    motherlodeHits: Number(readU64(data, 448)),
-    lastJackpotAmount: Number(readU64(data, 440)) / SALT_DECIMALS,
-    totalMintedSalt: Number(readU64(data, 464)) / SALT_DECIMALS,
-    totalBurnedSalt: Number(readU64(data, 472)) / SALT_DECIMALS,
+    lastRolledRound: Number(readU64(data, 440)),
+    lastJackpotAmount: Number(readU64(data, 456)) / SALT_DECIMALS,
+    motherlodeHits: Number(readU64(data, 464)),
+    totalMintedSalt: Number(readU64(data, 480)) / SALT_DECIMALS,
+    totalBurnedSalt: Number(readU64(data, 488)) / SALT_DECIMALS,
     motherlodeSalt: motherlodeUnminted + motherlodeVault,
-    totalActiveWeight: Number(readU128(data, 504)) / USDC_DECIMALS,
-    totalVolumeUsdc: Number(readU128(data, 568)) / USDC_DECIMALS,
-    totalTrades: Number(readU64(data, 584)),
-    totalLiquidations: Number(readU64(data, 592)),
-    minLeverage: data.readUInt16LE(600),
-    maxLeverage: data.readUInt16LE(602),
-    paused: data[604] === 1,
+    totalActiveWeight: Number(readU128(data, 520)) / USDC_DECIMALS,
+    totalVolumeUsdc: Number(readU128(data, 584)) / USDC_DECIMALS,
+    totalTrades: Number(readU64(data, 600)),
+    totalLiquidations: Number(readU64(data, 608)),
+    minLeverage: data.readUInt16LE(616),
+    maxLeverage: data.readUInt16LE(618),
+    paused: data[620] === 1,
   };
 }
 
@@ -158,7 +165,9 @@ export async function GET(req: NextRequest) {
       const markets = mktInfos.map((i) => (i ? decodeMarket(i.data) : null));
       const positions = posAccounts
         .map((a) => decodePosition(a.account.data))
-        .filter((p): p is DecodedPos => Boolean(p && (p.isOpen || p.unclaimedSalt > 0 || p.totalClaimedSalt > 0)));
+        .filter((p): p is DecodedPos =>
+          Boolean(p && (p.isOpen || p.unclaimedSalt > 0 || p.totalClaimedSalt > 0))
+        );
 
       base = {
         deployed: Boolean(progInfo?.executable),
@@ -198,10 +207,19 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    const roundSlots = base.config?.roundSlots || 150;
+    const currentRound = Math.floor(base.slot / roundSlots);
+    const roundSecondsLeft = Math.max(
+      0,
+      Math.round((roundSlots - (base.slot % roundSlots)) * 0.4)
+    );
+
     return NextResponse.json({
       deployed: base.deployed,
       initialized: Boolean(base.config),
       currentSlot: base.slot,
+      currentRound,
+      roundSecondsLeft,
       programId: SALT_1000X_PROGRAM_ID.toBase58(),
       config: base.config,
       markets: base.markets,

@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
-import { Connection } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import {
   DEFAULT_SOLANA_RPC_URL,
   SALT_1000X_PROGRAM_ID,
   derive1000xPdas,
 } from "@/lib/salt-1000x-tx";
-import { PublicKey } from "@solana/web3.js";
 
 export const dynamic = "force-dynamic";
 
@@ -25,8 +24,8 @@ export async function GET() {
       cluster,
       programId: SALT_1000X_PROGRAM_ID.toBase58(),
       deployed: Boolean(progInfo?.executable),
-      initialized: Boolean(cfgInfo && cfgInfo.data.length >= 606),
-      paused: cfgInfo && cfgInfo.data.length >= 606 ? cfgInfo.data[604] === 1 : false,
+      initialized: Boolean(cfgInfo && cfgInfo.data.length >= 622),
+      paused: cfgInfo && cfgInfo.data.length >= 622 ? cfgInfo.data[620] === 1 : false,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {

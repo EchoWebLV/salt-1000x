@@ -66,8 +66,10 @@ export async function POST(req: NextRequest) {
       publishTime = Number(info.data.readBigInt64LE(msgOff + 52));
     }
     const ageSec = Math.floor(Date.now() / 1000) - publishTime;
+    const pythApiKey = process.env.PYTH_API_KEY?.trim();
+    const maxSponsoredAge = pythApiKey ? 15 : 170;
 
-    if (info && ageSec >= 0 && ageSec <= 15) {
+    if (info && ageSec >= -30 && ageSec <= maxSponsoredAge) {
       return NextResponse.json({
         mode: "sponsored",
         pythPriceUpdate: mkt.sponsoredPda.toBase58(),
@@ -76,6 +78,15 @@ export async function POST(req: NextRequest) {
         ephemeralSecretKeys: [],
         ageSec,
       });
+    }
+
+    if (!pythApiKey) {
+      return NextResponse.json(
+        {
+          error: `On-chain Pyth feed for ${mkt.symbol} is temporarily stale (${ageSec}s old). Retry in a few seconds or configure PYTH_API_KEY.`,
+        },
+        { status: 503 }
+      );
     }
 
     const payerStr = body.payer?.trim();
@@ -93,7 +104,11 @@ export async function POST(req: NextRequest) {
     const payerPk = new PublicKey(payerStr);
     const hermesRes = await fetch(
       `https://hermes.pyth.network/v2/updates/price/latest?ids[]=0x${mkt.feedId}&encoding=base64`,
-      { cache: "no-store", signal: AbortSignal.timeout(4_000) }
+      {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${pythApiKey}` },
+        signal: AbortSignal.timeout(4_000),
+      }
     );
     if (!hermesRes.ok) {
       throw new Error(`Hermes HTTP ${hermesRes.status}`);

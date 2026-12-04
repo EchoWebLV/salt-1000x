@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Connection,
   Keypair,
@@ -43,7 +43,7 @@ type PriceMarket = {
   conf: number;
   publishTime: number;
   maxLeverage: number;
-  source: "hermes-live" | "fallback";
+  source: "ws-live" | "hermes-live" | "onchain-pyth" | "fallback";
 };
 
 type OnChainPosition = {
@@ -189,10 +189,145 @@ export default function Salt1000xTrade() {
     { text: "[SIM] 7xKp…3Fae liquidated @ 1000x (-0.09%) -> kept 100% SALT!" },
   ]);
 
+  const wsPricesRef = useRef<Record<string, { price: number; ts: number }>>({});
+  const wsLastPushRef = useRef<Record<string, number>>({});
+  const marketsRef = useRef(markets);
+  marketsRef.current = markets;
+
   const market = useMemo(
     () => markets.find((m) => m.id === selectedId) ?? markets[0],
     [markets, selectedId]
   );
+
+  useEffect(() => {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let useFallback = false;
+
+    const recordTick = (sym: string, price: number) => {
+      if (!Number.isFinite(price) || price <= 0) return;
+      const now = Date.now();
+      wsPricesRef.current[sym] = { price, ts: now };
+      if (now - (wsLastPushRef.current[sym] ?? 0) >= 25) {
+        wsLastPushRef.current[sym] = now;
+        pushTick(sym, price);
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      let gotMessage = false;
+      const isCoinbase = useFallback;
+      const url = isCoinbase
+        ? "wss://ws-feed.exchange.coinbase.com"
+        : "wss://stream.binance.com:9443/stream?streams=solusdt@bookTicker/btcusdt@bookTicker/ethusdt@bookTicker";
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        useFallback = !isCoinbase;
+        reconnectTimer = setTimeout(connect, 2_000);
+        return;
+      }
+
+      ws.onopen = () => {
+        if (closed || !ws) return;
+        if (isCoinbase) {
+          ws.send(
+            JSON.stringify({
+              type: "subscribe",
+              product_ids: ["SOL-USD", "BTC-USD", "ETH-USD"],
+              channels: ["ticker"],
+            })
+          );
+        }
+      };
+
+      ws.onmessage = (event) => {
+        gotMessage = true;
+        try {
+          const msg = JSON.parse(String(event.data));
+          if (isCoinbase) {
+            if (msg?.type !== "ticker") return;
+            const sym =
+              msg.product_id === "SOL-USD"
+                ? "SOL"
+                : msg.product_id === "BTC-USD"
+                ? "BTC"
+                : msg.product_id === "ETH-USD"
+                ? "ETH"
+                : null;
+            if (sym) recordTick(sym, Number(msg.price));
+          } else {
+            const d = msg?.data;
+            if (!d?.s) return;
+            const sym =
+              d.s === "SOLUSDT"
+                ? "SOL"
+                : d.s === "BTCUSDT"
+                ? "BTC"
+                : d.s === "ETHUSDT"
+                ? "ETH"
+                : null;
+            if (sym) recordTick(sym, (Number(d.b) + Number(d.a)) / 2);
+          }
+        } catch {
+          // Ignore malformed WS frame
+        }
+      };
+
+      ws.onerror = () => {
+        if (!gotMessage) useFallback = true;
+      };
+
+      ws.onclose = () => {
+        ws = null;
+        if (closed) return;
+        if (!gotMessage && !isCoinbase) useFallback = true;
+        reconnectTimer = setTimeout(connect, 2_000);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      const latest = wsPricesRef.current;
+      const now = Date.now();
+      setMarkets((prev) => {
+        let changed = false;
+        const next = prev.map((m) => {
+          const tick = latest[m.symbol];
+          if (!tick || now - tick.ts > 5_000) return m;
+          const pubSec = Math.floor(tick.ts / 1000);
+          if (m.price === tick.price && m.source === "ws-live" && m.publishTime === pubSec) {
+            return m;
+          }
+          changed = true;
+          return {
+            ...m,
+            price: tick.price,
+            publishTime: pubSec,
+            source: "ws-live" as const,
+          };
+        });
+        return changed ? next : prev;
+      });
+    }, 100);
+    return () => clearInterval(id);
+  }, []);
 
   const fetchPrices = useCallback(async () => {
     try {
@@ -200,8 +335,25 @@ export default function Salt1000xTrade() {
       if (!res.ok) return;
       const data = (await res.json()) as { markets: PriceMarket[] };
       if (data.markets?.length) {
-        setMarkets(data.markets);
-        for (const m of data.markets) pushTick(m.symbol, m.price);
+        const now = Date.now();
+        setMarkets((prev) =>
+          data.markets.map((m) => {
+            const wsTick = wsPricesRef.current[m.symbol];
+            if (wsTick && now - wsTick.ts <= 5_000) {
+              const existing = prev.find((p) => p.id === m.id);
+              return existing && existing.source === "ws-live"
+                ? existing
+                : {
+                    ...m,
+                    price: wsTick.price,
+                    publishTime: Math.floor(wsTick.ts / 1000),
+                    source: "ws-live",
+                  };
+            }
+            pushTick(m.symbol, m.price);
+            return m;
+          })
+        );
       }
     } catch {
       // Keep prior tick
@@ -224,7 +376,7 @@ export default function Salt1000xTrade() {
 
   useEffect(() => {
     void fetchPrices();
-    const id = setInterval(fetchPrices, 600);
+    const id = setInterval(fetchPrices, 5_000);
     return () => clearInterval(id);
   }, [fetchPrices]);
 
@@ -267,7 +419,9 @@ export default function Salt1000xTrade() {
       const t = Date.now();
       setNowMs(t);
       if (!simPos) return;
-      const curMkt = markets.find((m) => m.id === simPos.marketId) ?? market;
+      const curMkt =
+        marketsRef.current.find((m) => m.id === simPos.marketId) ??
+        marketsRef.current[0];
       const busted = simPos.isLong
         ? curMkt.price <= simPos.liqPrice
         : curMkt.price >= simPos.liqPrice;
@@ -299,7 +453,7 @@ export default function Salt1000xTrade() {
       setSimPendingSalt((p) => p + est.saltPerHour / 3600);
     }, 1000);
     return () => clearInterval(id);
-  }, [mode, simPos, markets, market, simPendingSalt, saltState?.config?.totalActiveWeight]);
+  }, [mode, simPos, simPendingSalt, saltState?.config?.totalActiveWeight]);
 
   const netMargin = margin * (1 - OPEN_FEE_MARGIN_BPS / 10_000);
   const notional = netMargin * lev;
@@ -773,7 +927,11 @@ export default function Salt1000xTrade() {
           <div>
             <dt>Oracle</dt>
             <dd className="num">
-              {market.source === "hermes-live" ? "Pyth Live" : "Fallback"}
+              {market.source === "ws-live"
+                ? "Live Stream · Pyth"
+                : market.source !== "fallback"
+                ? "Pyth Live"
+                : "Fallback"}
             </dd>
           </div>
           <div>

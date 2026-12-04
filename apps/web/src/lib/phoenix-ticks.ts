@@ -5,7 +5,7 @@ export interface Tick {
 
 type Listener = (symbol: string, tick: Tick) => void;
 
-const KEEP = 1_500;
+const KEEP = 3_000;
 const ticks = new Map<string, Tick[]>();
 const listeners = new Set<Listener>();
 

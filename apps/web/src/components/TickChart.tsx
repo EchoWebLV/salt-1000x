@@ -216,7 +216,7 @@ export default function TickChart({
       if (last === null) {
         ctx.fillStyle = MUTED;
         ctx.textAlign = "center";
-        ctx.fillText("Waiting for Phoenix prices", x1 / 2, yb / 2 + 70);
+        ctx.fillText("Connecting to live stream…", x1 / 2, yb / 2 + 70);
         return;
       }
 

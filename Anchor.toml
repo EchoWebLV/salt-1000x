@@ -1,0 +1,22 @@
+[toolchain]
+anchor_version = "0.31.1"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+salt_1000x = "8AsvxCZQC7eeMKyNutA41HCqwNuRpGF2UzvuB6n2uPPd"
+
+[programs.devnet]
+salt_1000x = "8AsvxCZQC7eeMKyNutA41HCqwNuRpGF2UzvuB6n2uPPd"
+
+[programs.mainnet]
+salt_1000x = "8AsvxCZQC7eeMKyNutA41HCqwNuRpGF2UzvuB6n2uPPd"
+
+[registry]
+url = "https://api.apr.dev"
+
+[provider]
+cluster = "localnet"
+wallet = "~/.config/solana/id.json"

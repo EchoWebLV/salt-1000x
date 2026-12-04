@@ -1,0 +1,21 @@
+# Build & toolchain artifacts
+target/
+.anchor/
+**/*.rs.bk
+*.tsbuildinfo
+
+# Keys & secrets (never commit deployer or mint keypairs!)
+**/*-keypair*.json
+.env
+.env.*
+!.env.example
+
+# Dependencies & Next.js build output
+node_modules/
+apps/web/.next/
+apps/web/out/
+.vercel/
+
+# OS & logs
+.DS_Store
+*.log

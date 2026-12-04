@@ -1,0 +1,13 @@
+{
+  "name": "SALT 1000x",
+  "symbol": "SALT",
+  "description": "Isolated 10x–1000x Pyth-oracle perpetuals + ORE-style Proof-of-Skin-in-the-Game $SALT mining. 0% premine, 3,000,000 cap, 1-in-250 Motherlode jackpot funded by trading fees.",
+  "image": "https://salt.trade/salt-logo.svg",
+  "external_url": "https://salt.trade",
+  "attributes": [
+    { "trait_type": "Premine", "value": "0%" },
+    { "trait_type": "Max Supply", "value": "3,000,000 SALT" },
+    { "trait_type": "Leverage", "value": "10x – 1000x" },
+    { "trait_type": "Buyback Split", "value": "50% Burn / 40% Motherlode / 10% Ops" }
+  ]
+}

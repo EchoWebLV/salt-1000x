@@ -1,0 +1,17 @@
+{
+  "name": "salt-1000x",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SALT 1000x — Isolated 10x–1000x Pyth Perps + ORE-style Proof-of-Skin-in-the-Game $SALT Mining",
+  "scripts": {
+    "test:rust": "cargo test --manifest-path programs/salt-1000x/Cargo.toml",
+    "build:program": "anchor build --no-idl",
+    "typecheck:web": "npm --prefix apps/web run typecheck",
+    "build:web": "npm --prefix apps/web run build",
+    "dev:web": "npm --prefix apps/web run dev",
+    "preflight": "node scripts/preflight.mjs",
+    "init:devnet": "node scripts/init.mjs --cluster devnet",
+    "init:mainnet": "node scripts/init.mjs --cluster mainnet",
+    "keeper:liquidate": "node scripts/liquidator.mjs"
+  }
+}

@@ -1,0 +1,1005 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Connection, PublicKey, Transaction } from "@solana/web3.js";
+import Mark from "./Mark";
+import TickChart, { type Level } from "./TickChart";
+import SaltMining, { type Miner1000xRow } from "./SaltMining";
+import { pushTick } from "@/lib/phoenix-ticks";
+import {
+  DEFAULT_GLOBAL_EMISSION_SALT_PER_HR,
+  OPEN_FEE_MARGIN_BPS,
+  computeLiqPrice,
+  computeUnrealizedPnl,
+  estimateSaltPerHour,
+} from "@/lib/salt-1000x-math";
+import {
+  MAINNET_USDC_MINT,
+  PYTH_MARKETS,
+  SALT_1000X_PROGRAM_ID,
+  buildClaimSaltIx,
+  buildClosePositionIx,
+  buildOpenPositionIx,
+  getClientRpcUrl,
+  withPriorityFee,
+} from "@/lib/salt-1000x-tx";
+import { useSolanaWallet, type WalletProviderId } from "@/lib/wallet";
+
+type PriceMarket = {
+  id: number;
+  symbol: string;
+  displayName: string;
+  price: number;
+  conf: number;
+  publishTime: number;
+  maxLeverage: number;
+  source: "hermes-live" | "fallback";
+};
+
+type OnChainPosition = {
+  owner: string;
+  marketId: number;
+  isOpen: boolean;
+  isLong: boolean;
+  leverage: number;
+  marginUsdc: number;
+  netMarginUsdc: number;
+  notionalUsdc: number;
+  entryPrice: number;
+  liqPrice: number;
+  openedSlot: number;
+  openedTs: number;
+  roundPendingSalt: number;
+  unclaimedSalt: number;
+  totalClaimedSalt: number;
+};
+
+type OnChainState = {
+  deployed: boolean;
+  initialized: boolean;
+  currentSlot: number;
+  programId: string;
+  walletUsdc: number;
+  walletSol: number;
+  config: {
+    usdcMint: string;
+    saltMint: string;
+    motherlodeVault: string;
+    maxSupplySalt: number;
+    emissionPerMinSalt: number;
+    jackpotOddsDenom: number;
+    minHoldSlots: number;
+    minMarginUsdc: number;
+    maxMarginUsdc: number;
+    lpLiquidityUsdc: number;
+    availableLpUsdc: number;
+    motherlodeHits: number;
+    lastJackpotAmount: number;
+    totalMintedSalt: number;
+    totalBurnedSalt: number;
+    motherlodeSalt: number;
+    totalActiveWeight: number;
+    totalVolumeUsdc: number;
+    totalTrades: number;
+    totalLiquidations: number;
+    paused: boolean;
+  } | null;
+  market: {
+    marketId: number;
+    maxLeverage: number;
+    totalLongOiUsd: number;
+    totalShortOiUsd: number;
+    activePositions: number;
+    enabled: boolean;
+  } | null;
+  userPositions: OnChainPosition[];
+  miners: Miner1000xRow[];
+};
+
+const LEVERAGES = [10, 50, 100, 250, 500, 1000];
+const MARGINS = [1, 5, 10, 50];
+const MIN_HOLD_SECONDS = 60;
+const SIM_JACKPOT_ODDS = 250;
+
+const decimals = (p: number) => (p >= 10_000 ? 1 : p >= 1_000 ? 2 : 3);
+const fmtPrice = (p: number) =>
+  p.toLocaleString("en-US", {
+    minimumFractionDigits: decimals(p),
+    maximumFractionDigits: decimals(p),
+  });
+const shortAddr = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+const solscanTxUrl = (sig: string) =>
+  process.env.NEXT_PUBLIC_SOLANA_CLUSTER === "devnet"
+    ? `https://solscan.io/tx/${sig}?cluster=devnet`
+    : `https://solscan.io/tx/${sig}`;
+
+export default function Salt1000xTrade() {
+  const wallet = useSolanaWallet();
+  const connection = useMemo(
+    () => new Connection(getClientRpcUrl(), "confirmed"),
+    []
+  );
+
+  const [mode, setMode] = useState<"live" | "sim">("live");
+  const [markets, setMarkets] = useState<PriceMarket[]>(() =>
+    PYTH_MARKETS.map((m) => ({
+      id: m.id,
+      symbol: m.symbol,
+      displayName: m.displayName,
+      price: m.fallbackPrice,
+      conf: 0,
+      publishTime: 0,
+      maxLeverage: m.maxLeverage,
+      source: "fallback",
+    }))
+  );
+  const [selectedId, setSelectedId] = useState<number>(0);
+  const [side, setSide] = useState<"long" | "short">("long");
+  const [lev, setLev] = useState<number>(500);
+  const [margin, setMargin] = useState<number>(10);
+  const [tab, setTab] = useState<"positions" | "feed">("positions");
+
+  const [submitting, setSubmitting] = useState(false);
+  const [claiming, setClaiming] = useState(false);
+  const [msg, setMsg] = useState<{ text: string; warn: boolean } | null>(null);
+  const [sig, setSig] = useState("");
+  const [saltState, setSaltState] = useState<OnChainState | null>(null);
+
+  const [simPos, setSimPos] = useState<{
+    marketId: number;
+    symbol: string;
+    isLong: boolean;
+    leverage: number;
+    marginUsd: number;
+    netMarginUsd: number;
+    notionalUsd: number;
+    entryPrice: number;
+    liqPrice: number;
+    openedAtMs: number;
+  } | null>(null);
+  const [simPendingSalt, setSimPendingSalt] = useState(0);
+  const [simUnclaimedSalt, setSimUnclaimedSalt] = useState(0);
+  const [simClaimedSalt, setSimClaimedSalt] = useState(0);
+  const [simMotherlode, setSimMotherlode] = useState(14_820.5);
+  const [simHits, setSimHits] = useState(2);
+  const [simLastHit, setSimLastHit] = useState(890.2);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [liveFeed, setLiveFeed] = useState<Array<{ text: string; txSig?: string }>>([]);
+  const [simFeed, setSimFeed] = useState<Array<{ text: string; txSig?: string }>>([
+    { text: "[SIM] Connected to Pyth Hermes real-time feeds (SOL / BTC / ETH)" },
+    { text: "[SIM] 7xKp…3Fae liquidated @ 1000x (-0.09%) -> kept 100% SALT!" },
+  ]);
+
+  const market = useMemo(
+    () => markets.find((m) => m.id === selectedId) ?? markets[0],
+    [markets, selectedId]
+  );
+
+  const fetchPrices = useCallback(async () => {
+    try {
+      const res = await fetch("/api/pyth/prices", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { markets: PriceMarket[] };
+      if (data.markets?.length) {
+        setMarkets(data.markets);
+        for (const m of data.markets) pushTick(m.symbol, m.price);
+      }
+    } catch {
+      // Keep prior tick
+    }
+  }, []);
+
+  const fetchSaltState = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams({ marketId: String(selectedId) });
+      if (wallet.publicKey) qs.set("owner", wallet.publicKey.toBase58());
+      const res = await fetch(`/api/salt/state?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      setSaltState((await res.json()) as OnChainState);
+    } catch {
+      // Keep prior state
+    }
+  }, [selectedId, wallet.publicKey]);
+
+  useEffect(() => {
+    void fetchPrices();
+    const id = setInterval(fetchPrices, 600);
+    return () => clearInterval(id);
+  }, [fetchPrices]);
+
+  useEffect(() => {
+    void fetchSaltState();
+    const id = setInterval(fetchSaltState, 5_000);
+    return () => clearInterval(id);
+  }, [fetchSaltState]);
+
+  useEffect(() => {
+    if (lev > market.maxLeverage) setLev(market.maxLeverage);
+  }, [market.maxLeverage, lev]);
+
+  // Real-time Sim ticker + auto-liquidation detector on live Pyth price ticks!
+  useEffect(() => {
+    if (mode !== "sim") return;
+    const id = setInterval(() => {
+      const t = Date.now();
+      setNowMs(t);
+      if (!simPos) return;
+      const curMkt = markets.find((m) => m.id === simPos.marketId) ?? market;
+      const busted = simPos.isLong
+        ? curMkt.price <= simPos.liqPrice
+        : curMkt.price >= simPos.liqPrice;
+      if (busted) {
+        setSimUnclaimedSalt((u) => u + simPendingSalt);
+        setSimFeed((f) => [
+          {
+            text: `[SIM] BUSTED ${simPos.symbol} ${simPos.leverage}x @ $${fmtPrice(curMkt.price)} — Kept 100% (${simPendingSalt.toFixed(4)} SALT)!`,
+          },
+          ...f.slice(0, 7),
+        ]);
+        setMsg({
+          text: `[SIM] Liquidated @ $${fmtPrice(curMkt.price)}! You kept 100% of ${simPendingSalt.toFixed(4)} SALT.`,
+          warn: true,
+        });
+        setSimPos(null);
+        setSimPendingSalt(0);
+        return;
+      }
+
+      const est = estimateSaltPerHour({
+        marginUsd: simPos.marginUsd,
+        leverage: simPos.leverage,
+        isLong: simPos.isLong,
+        totalLongOiUsd: 45_000,
+        totalShortOiUsd: 35_000,
+        totalActiveWeight: saltState?.config?.totalActiveWeight ?? 0,
+      });
+      setSimPendingSalt((p) => p + est.saltPerHour / 3600);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [mode, simPos, markets, market, simPendingSalt, saltState?.config?.totalActiveWeight]);
+
+  const netMargin = margin * (1 - OPEN_FEE_MARGIN_BPS / 10_000);
+  const notional = netMargin * lev;
+  const maxProfitUsd = netMargin * 10;
+  const estBust = computeLiqPrice(market.price, side === "long", lev);
+  const longOi = saltState?.market?.totalLongOiUsd ?? 45_000;
+  const shortOi = saltState?.market?.totalShortOiUsd ?? 35_000;
+
+  const preview = useMemo(
+    () =>
+      estimateSaltPerHour({
+        marginUsd: margin,
+        leverage: lev,
+        isLong: side === "long",
+        totalLongOiUsd: longOi,
+        totalShortOiUsd: shortOi,
+        totalActiveWeight: saltState?.config?.totalActiveWeight ?? 0,
+        globalEmissionSaltPerHour: saltState?.config?.emissionPerMinSalt
+          ? saltState.config.emissionPerMinSalt * 60
+          : DEFAULT_GLOBAL_EMISSION_SALT_PER_HR,
+      }),
+    [margin, lev, side, longOi, shortOi, saltState?.config]
+  );
+
+  const liveOpenPositions = useMemo(
+    () => (saltState?.userPositions ?? []).filter((p) => p.isOpen),
+    [saltState?.userPositions]
+  );
+  const activeLivePos =
+    liveOpenPositions.find((p) => p.marketId === selectedId) ??
+    liveOpenPositions[0] ??
+    null;
+
+  async function resolvePythUpdateAccount(marketId: number): Promise<PublicKey> {
+    const res = await fetch("/api/pyth/update-ix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ marketId }),
+    });
+    const data = (await res.json()) as { pythPriceUpdate?: string; error?: string };
+    if (!res.ok || !data.pythPriceUpdate) {
+      throw new Error(data.error || "Failed to fetch Pyth oracle account");
+    }
+    return new PublicKey(data.pythPriceUpdate);
+  }
+
+  async function handleLiveOpen() {
+    if (!wallet.publicKey) {
+      setMsg({ text: "Connect Solflare, Phantom, or Backpack first.", warn: true });
+      return;
+    }
+    if (!saltState?.initialized || !saltState.config) {
+      setMsg({
+        text: "Program awaiting deploy/init on-chain. Switch to Sim to test 1000x immediately!",
+        warn: true,
+      });
+      return;
+    }
+    if (saltState.walletSol < 0.004) {
+      setMsg({
+        text: `Low SOL (${saltState.walletSol.toFixed(4)} SOL). Need ~0.005 SOL for gas/PDA rent.`,
+        warn: true,
+      });
+      return;
+    }
+    if (margin > saltState.walletUsdc) {
+      setMsg({
+        text: `Insufficient wallet USDC ($${saltState.walletUsdc.toFixed(2)} available, need $${margin}).`,
+        warn: true,
+      });
+      return;
+    }
+    if (netMargin + maxProfitUsd > saltState.config.availableLpUsdc) {
+      setMsg({
+        text: `LP vault liquidity ($${saltState.config.availableLpUsdc.toFixed(2)}) below max payout ($${(netMargin + maxProfitUsd).toFixed(2)}).`,
+        warn: true,
+      });
+      return;
+    }
+
+    setSubmitting(true);
+    setMsg(null);
+    setSig("");
+    try {
+      const pythPk = await resolvePythUpdateAccount(market.id);
+      const usdcMint = new PublicKey(saltState.config.usdcMint || MAINNET_USDC_MINT);
+      const ix = buildOpenPositionIx({
+        owner: wallet.publicKey,
+        usdcMint,
+        marketId: market.id,
+        isLong: side === "long",
+        marginUsdcRaw: BigInt(Math.round(margin * 1_000_000)),
+        leverage: lev,
+        pythPriceUpdate: pythPk,
+      });
+      const txid = await wallet.signAndSendTransaction(
+        withPriorityFee(new Transaction().add(ix)),
+        connection
+      );
+      setSig(txid);
+      setMsg({
+        text: `Opened ${lev}x ${side.toUpperCase()} ${market.symbol} ($${Math.round(notional)} size).`,
+        warn: false,
+      });
+      setLiveFeed((f) => [
+        { text: `Opened ${lev}x ${side.toUpperCase()} ${market.symbol} ($${margin})`, txSig: txid },
+        ...f.slice(0, 7),
+      ]);
+      await fetchSaltState();
+    } catch (e) {
+      setMsg({
+        text: e instanceof Error ? e.message : "Open position failed.",
+        warn: true,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleLiveClose(marketId: number) {
+    if (!wallet.publicKey || !saltState?.config) return;
+    setSubmitting(true);
+    setMsg(null);
+    setSig("");
+    try {
+      const pythPk = await resolvePythUpdateAccount(marketId);
+      const usdcMint = new PublicKey(saltState.config.usdcMint || MAINNET_USDC_MINT);
+      const ix = buildClosePositionIx({
+        owner: wallet.publicKey,
+        usdcMint,
+        marketId,
+        pythPriceUpdate: pythPk,
+      });
+      const txid = await wallet.signAndSendTransaction(
+        withPriorityFee(new Transaction().add(ix)),
+        connection
+      );
+      setSig(txid);
+      setMsg({ text: "Position closed & $SALT settled.", warn: false });
+      setLiveFeed((f) => [{ text: `Closed market #${marketId}`, txSig: txid }, ...f.slice(0, 7)]);
+      await fetchSaltState();
+    } catch (e) {
+      setMsg({
+        text: e instanceof Error ? e.message : "Close failed.",
+        warn: true,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleLiveClaim() {
+    if (!wallet.publicKey || !saltState?.config?.saltMint) return;
+    setClaiming(true);
+    setMsg(null);
+    setSig("");
+    try {
+      const ix = buildClaimSaltIx({
+        owner: wallet.publicKey,
+        marketId: activeLivePos?.marketId ?? selectedId,
+        saltMint: new PublicKey(saltState.config.saltMint),
+        motherlodeVault: new PublicKey(saltState.config.motherlodeVault),
+      });
+      const txid = await wallet.signAndSendTransaction(
+        withPriorityFee(new Transaction().add(ix)),
+        connection
+      );
+      setSig(txid);
+      setMsg({ text: "Claimed $SALT to your wallet!", warn: false });
+      await fetchSaltState();
+    } catch (e) {
+      setMsg({
+        text: e instanceof Error ? e.message : "Claim failed.",
+        warn: true,
+      });
+    } finally {
+      setClaiming(false);
+    }
+  }
+
+  function handleSimOpen() {
+    if (simPos) {
+      setMsg({ text: "Close your open Sim position first.", warn: true });
+      return;
+    }
+    const simNet = margin * (1 - OPEN_FEE_MARGIN_BPS / 10_000);
+    const simNotional = simNet * lev;
+    const liq = computeLiqPrice(market.price, side === "long", lev);
+    setSimPos({
+      marketId: market.id,
+      symbol: market.symbol,
+      isLong: side === "long",
+      leverage: lev,
+      marginUsd: margin,
+      netMarginUsd: simNet,
+      notionalUsd: simNotional,
+      entryPrice: market.price,
+      liqPrice: liq,
+      openedAtMs: Date.now(),
+    });
+    setSimPendingSalt(0);
+    setSimMotherlode((m) => m + margin * 0.02);
+    setMsg({
+      text: `[SIM] Opened ${lev}x ${side.toUpperCase()} ${market.symbol} @ $${fmtPrice(market.price)} (Bust: $${fmtPrice(liq)}).`,
+      warn: false,
+    });
+    setSimFeed((f) => [
+      { text: `[SIM] ${lev}x ${side.toUpperCase()} ${market.symbol} · $${Math.round(simNotional).toLocaleString()} notional` },
+      ...f.slice(0, 7),
+    ]);
+  }
+
+  function handleSimClose() {
+    if (!simPos) return;
+    const heldSec = (Date.now() - simPos.openedAtMs) / 1000;
+    const curPrice = (markets.find((m) => m.id === simPos.marketId) ?? market).price;
+    const pnl = computeUnrealizedPnl(
+      simPos.entryPrice,
+      curPrice,
+      simPos.notionalUsd,
+      simPos.isLong,
+      simPos.netMarginUsd
+    );
+    const vested = heldSec >= MIN_HOLD_SECONDS ? simPendingSalt : simPendingSalt * 0.5;
+    const forfeited = simPendingSalt - vested;
+    setSimUnclaimedSalt((u) => u + vested);
+    setSimMotherlode((m) => m + forfeited);
+    setMsg({
+      text: `[SIM] Closed ${simPos.symbol} (${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)} PnL) · +${vested.toFixed(4)} SALT.`,
+      warn: false,
+    });
+    setSimPos(null);
+    setSimPendingSalt(0);
+  }
+
+  function handleSimClaim() {
+    if (simUnclaimedSalt <= 0) return;
+    const amt = simUnclaimedSalt;
+    setSimClaimedSalt((c) => c + amt);
+    setSimUnclaimedSalt(0);
+    if (Math.random() < 0.05) {
+      setSimHits((h) => h + 1);
+      setSimLastHit(simMotherlode);
+      setSimClaimedSalt((c) => c + simMotherlode);
+      setSimMotherlode(0);
+    }
+    setMsg({ text: `[SIM] Claimed ${amt.toFixed(4)} $SALT.`, warn: false });
+  }
+
+  const shownLevels: Level[] = useMemo(() => {
+    const out: Level[] = [];
+    if (mode === "live" && activeLivePos && activeLivePos.marketId === market.id) {
+      out.push({ price: activeLivePos.entryPrice, title: "Entry", kind: "entry" });
+      out.push({ price: activeLivePos.liqPrice, title: "Bust", kind: "bust" });
+    } else if (mode === "sim" && simPos && simPos.marketId === market.id) {
+      out.push({ price: simPos.entryPrice, title: "Entry", kind: "entry" });
+      out.push({ price: simPos.liqPrice, title: "Bust", kind: "bust" });
+    } else {
+      out.push({ price: estBust, title: `Bust (${lev}x)`, kind: "preview" });
+    }
+    return out;
+  }, [mode, activeLivePos, simPos, market.id, estBust, lev]);
+
+  const holdSec =
+    mode === "live" && activeLivePos && activeLivePos.openedTs > 0
+      ? Math.max(0, Math.floor(Date.now() / 1000) - activeLivePos.openedTs)
+      : mode === "sim" && simPos
+      ? Math.max(0, Math.floor((nowMs - simPos.openedAtMs) / 1000))
+      : 0;
+
+  const walletButtons: Array<{ id: WalletProviderId; label: string }> = [
+    { id: "solflare", label: "Solflare" },
+    { id: "phantom", label: "Phantom" },
+    { id: "backpack", label: "Backpack" },
+  ];
+
+  const userTotalUnclaimed = (saltState?.userPositions ?? []).reduce(
+    (s, p) => s + p.unclaimedSalt,
+    0
+  );
+  const userTotalClaimed = (saltState?.userPositions ?? []).reduce(
+    (s, p) => s + p.totalClaimedSalt,
+    0
+  );
+
+  return (
+    <main className="ex">
+      <header className="nav">
+        <Mark />
+        <span className="who">
+          <div className="seg two" role="group" aria-label="Mode">
+            <button
+              type="button"
+              aria-pressed={mode === "live"}
+              onClick={() => setMode("live")}
+            >
+              Live
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === "sim"}
+              onClick={() => setMode("sim")}
+            >
+              Sim
+            </button>
+          </div>
+          {wallet.publicKey ? (
+            <>
+              <span className="num">
+                ${(saltState?.walletUsdc ?? 0).toFixed(2)} USDC
+              </span>
+              <span className="muted num">
+                {(saltState?.walletSol ?? 0).toFixed(3)} SOL
+              </span>
+              <span className="muted">
+                {shortAddr(wallet.publicKey.toBase58())}
+              </span>
+              <button type="button" className="link" onClick={wallet.disconnect}>
+                Sign out
+              </button>
+            </>
+          ) : (
+            walletButtons.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                className="ghost"
+                disabled={wallet.connecting}
+                onClick={() => wallet.connect(w.id)}
+              >
+                {w.label}
+              </button>
+            ))
+          )}
+        </span>
+      </header>
+
+      <section className="market" aria-label="Market">
+        <div className="coins" role="group" aria-label="Markets">
+          {markets.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              aria-pressed={market.id === m.id}
+              onClick={() => setSelectedId(m.id)}
+            >
+              <b>{m.symbol}</b>
+              <span className="num chg up">{m.maxLeverage}x</span>
+              <span className="num px">${fmtPrice(m.price)}</span>
+            </button>
+          ))}
+        </div>
+
+        <dl className="stats">
+          <div>
+            <dt>Oracle</dt>
+            <dd className="num">
+              {market.source === "hermes-live" ? "Pyth Live" : "Fallback"}
+            </dd>
+          </div>
+          <div>
+            <dt>LP Vault Available</dt>
+            <dd className="num">
+              ${(saltState?.config?.availableLpUsdc ?? 0).toFixed(2)}
+            </dd>
+          </div>
+          <div>
+            <dt>Trades / Busts</dt>
+            <dd className="num">
+              {saltState?.config?.totalTrades ?? 0} ·{" "}
+              {saltState?.config?.totalLiquidations ?? 0}
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section className="chartbox" aria-label="Chart">
+        <div className="chartbar">
+          <strong className="num">
+            {market.symbol}/USD · Pyth 1000x
+          </strong>
+          <span className="num">${fmtPrice(market.price)}</span>
+        </div>
+        <TickChart
+          symbol={market.symbol}
+          levels={shownLevels}
+          fit={[market.price, estBust]}
+          decimals={decimals(market.price)}
+        />
+      </section>
+
+      <aside className="side">
+        <section className="ticket" aria-label="Trade">
+          <div className="sides" role="group" aria-label="Side">
+            <button
+              type="button"
+              className="long"
+              aria-pressed={side === "long"}
+              onClick={() => setSide("long")}
+            >
+              Long
+            </button>
+            <button
+              type="button"
+              className="short"
+              aria-pressed={side === "short"}
+              onClick={() => setSide("short")}
+            >
+              Short
+            </button>
+          </div>
+
+          <div className="field">
+            <span className="label">Leverage (up to {market.maxLeverage}x)</span>
+            <div className="seg" role="group" aria-label="Leverage">
+              {LEVERAGES.filter((l) => l <= market.maxLeverage).map((l) => (
+                <button
+                  key={l}
+                  type="button"
+                  aria-pressed={lev === l}
+                  onClick={() => setLev(l)}
+                >
+                  {l}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="field">
+            <label className="label" htmlFor="margin">
+              Margin, USDC ($1 – $50)
+            </label>
+            <div className="margin">
+              <input
+                id="margin"
+                className="num"
+                type="number"
+                min={1}
+                max={50}
+                step={1}
+                value={margin}
+                onChange={(e) =>
+                  setMargin(Math.max(1, Math.min(50, Number(e.target.value) || 1)))
+                }
+              />
+              {MARGINS.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  aria-pressed={margin === m}
+                  onClick={() => setMargin(m)}
+                >
+                  ${m}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <dl className="sum">
+            <div>
+              <dt>Position size</dt>
+              <dd className="num">${Math.round(notional).toLocaleString("en-US")}</dd>
+            </div>
+            <div>
+              <dt>Entry, about</dt>
+              <dd className="num">${fmtPrice(market.price)}</dd>
+            </div>
+            <div>
+              <dt>Bust price (90% loss)</dt>
+              <dd className="num down">${fmtPrice(estBust)}</dd>
+            </div>
+            <div>
+              <dt>Max payout (10x profit)</dt>
+              <dd className="num">${(netMargin + maxProfitUsd).toFixed(2)}</dd>
+            </div>
+            <div>
+              <dt>Mining boost / rate</dt>
+              <dd className="num up">
+                {preview.leverageMultiplier.toFixed(1)}x ·{" "}
+                {preview.saltPerHour.toFixed(2)} SALT/hr
+              </dd>
+            </div>
+          </dl>
+
+          <button
+            type="button"
+            className={`go ${side}`}
+            disabled={submitting || (mode === "live" && !wallet.publicKey)}
+            onClick={mode === "live" ? () => void handleLiveOpen() : handleSimOpen}
+          >
+            {mode === "live" && !wallet.publicKey
+              ? "Connect wallet to bet"
+              : submitting
+              ? "Sign in wallet…"
+              : `${mode === "sim" ? "[SIM] " : ""}${side === "long" ? "Long" : "Short"} ${market.symbol} ${lev}x ($${margin})`}
+          </button>
+
+          {msg && (
+            <div className={`note ${msg.warn ? "warn" : ""}`} role="status">
+              {msg.text}{" "}
+              {sig && (
+                <a href={solscanTxUrl(sig)} target="_blank" rel="noreferrer">
+                  View tx
+                </a>
+              )}
+            </div>
+          )}
+
+          <p className="fine">
+            1-click directly from Phantom/Solflare USDC. At 1000x a 0.09% move
+            liquidates you—if busted, you keep 100% of mined $SALT.
+          </p>
+        </section>
+
+        {wallet.publicKey && (
+          <section className="wallet" aria-label="Wallet">
+            <div className="row">
+              <h2>{wallet.walletId}</h2>
+              <span className="fine num">
+                ID: {shortAddr(SALT_1000X_PROGRAM_ID.toBase58())}
+              </span>
+            </div>
+            <code className="addr">{wallet.publicKey.toBase58()}</code>
+            <dl className="bal">
+              <div>
+                <dt>Wallet USDC</dt>
+                <dd className="num">${(saltState?.walletUsdc ?? 0).toFixed(2)}</dd>
+              </div>
+              <div>
+                <dt>Program state</dt>
+                <dd className="num">
+                  {saltState?.initialized
+                    ? "Live"
+                    : saltState?.deployed
+                    ? "Needs init"
+                    : "Ready to deploy"}
+                </dd>
+              </div>
+            </dl>
+          </section>
+        )}
+      </aside>
+
+      <section className="tabs" aria-label="Positions and feed">
+        <div className="tabbar" role="group" aria-label="Show">
+          <button
+            type="button"
+            aria-pressed={tab === "positions"}
+            onClick={() => setTab("positions")}
+          >
+            Positions (
+            {mode === "live" ? liveOpenPositions.length : simPos ? 1 : 0})
+          </button>
+          <button
+            type="button"
+            aria-pressed={tab === "feed"}
+            onClick={() => setTab("feed")}
+          >
+            Feed
+          </button>
+        </div>
+
+        {tab === "positions" &&
+          (mode === "live" ? (
+            !liveOpenPositions.length ? (
+              <p className="fine">No open isolated positions.</p>
+            ) : (
+              <div className="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Market</th>
+                      <th className="r">Size</th>
+                      <th className="r">Entry</th>
+                      <th className="r">Bust</th>
+                      <th className="r">PnL</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {liveOpenPositions.map((p) => {
+                      const mkt = markets.find((m) => m.id === p.marketId) ?? market;
+                      const pnl = computeUnrealizedPnl(
+                        p.entryPrice,
+                        mkt.price,
+                        p.notionalUsdc,
+                        p.isLong,
+                        p.netMarginUsdc
+                      );
+                      return (
+                        <tr key={p.marketId}>
+                          <td>
+                            <b className={p.isLong ? "up" : "down"}>
+                              {mkt.symbol} {p.leverage}x {p.isLong ? "L" : "S"}
+                            </b>
+                          </td>
+                          <td className="r num">${Math.round(p.notionalUsdc)}</td>
+                          <td className="r num">${fmtPrice(p.entryPrice)}</td>
+                          <td className="r num down">${fmtPrice(p.liqPrice)}</td>
+                          <td className={`r num ${pnl >= 0 ? "up" : "down"}`}>
+                            {pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}
+                          </td>
+                          <td className="r">
+                            <button
+                              type="button"
+                              className="ghost"
+                              disabled={submitting}
+                              onClick={() => void handleLiveClose(p.marketId)}
+                            >
+                              Close
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : !simPos ? (
+            <p className="fine">No open Sim position. Try 1000x above!</p>
+          ) : (
+            <div className="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Market</th>
+                    <th className="r">Size</th>
+                    <th className="r">Entry</th>
+                    <th className="r">Bust</th>
+                    <th className="r">PnL</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {(() => {
+                    const mkt =
+                      markets.find((m) => m.id === simPos.marketId) ?? market;
+                    const pnl = computeUnrealizedPnl(
+                      simPos.entryPrice,
+                      mkt.price,
+                      simPos.notionalUsd,
+                      simPos.isLong,
+                      simPos.netMarginUsd
+                    );
+                    return (
+                      <tr>
+                        <td>
+                          <b className={simPos.isLong ? "up" : "down"}>
+                            {simPos.symbol} {simPos.leverage}x{" "}
+                            {simPos.isLong ? "L" : "S"}
+                          </b>
+                        </td>
+                        <td className="r num">${Math.round(simPos.notionalUsd)}</td>
+                        <td className="r num">${fmtPrice(simPos.entryPrice)}</td>
+                        <td className="r num down">${fmtPrice(simPos.liqPrice)}</td>
+                        <td className={`r num ${pnl >= 0 ? "up" : "down"}`}>
+                          {pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}
+                        </td>
+                        <td className="r">
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={handleSimClose}
+                          >
+                            Close
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })()}
+                </tbody>
+              </table>
+            </div>
+          ))}
+
+        {tab === "feed" && (
+          <ul className="miners">
+            {(mode === "live" ? liveFeed : simFeed).map((item, i) => (
+              <li key={i}>
+                <span className="fine">•</span>
+                <span>{item.text}</span>
+                {"txSig" in item && item.txSig ? (
+                  <a href={solscanTxUrl(item.txSig)} target="_blank" rel="noreferrer">
+                    Tx
+                  </a>
+                ) : (
+                  <span />
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <aside className="minecol">
+        <SaltMining
+          you={wallet.publicKey?.toBase58()}
+          mode={mode}
+          onChainInitialized={Boolean(saltState?.initialized)}
+          miners={saltState?.miners ?? []}
+          active={mode === "live" ? Boolean(activeLivePos) : Boolean(simPos)}
+          holdSec={holdSec}
+          minHoldSec={MIN_HOLD_SECONDS}
+          ratePerHr={preview.saltPerHour}
+          levBoost={preview.leverageMultiplier}
+          oiBoost={preview.oiMultiplier}
+          pendingSalt={
+            mode === "live" ? activeLivePos?.roundPendingSalt ?? 0 : simPendingSalt
+          }
+          unclaimedSalt={mode === "live" ? userTotalUnclaimed : simUnclaimedSalt}
+          claimedSalt={mode === "live" ? userTotalClaimed : simClaimedSalt}
+          motherlodeSalt={
+            mode === "live"
+              ? saltState?.config?.motherlodeSalt ?? 0
+              : simMotherlode
+          }
+          jackpotOddsDenom={
+            saltState?.config?.jackpotOddsDenom ?? SIM_JACKPOT_ODDS
+          }
+          motherlodeHits={
+            mode === "live" ? saltState?.config?.motherlodeHits ?? 0 : simHits
+          }
+          lastJackpotAmount={
+            mode === "live"
+              ? saltState?.config?.lastJackpotAmount ?? 0
+              : simLastHit
+          }
+          totalMintedSalt={saltState?.config?.totalMintedSalt ?? 0}
+          maxSupplySalt={saltState?.config?.maxSupplySalt ?? 3_000_000}
+          totalBurnedSalt={saltState?.config?.totalBurnedSalt ?? 0}
+          emissionPerMinSalt={saltState?.config?.emissionPerMinSalt ?? 1.0}
+          canClaim={
+            mode === "live"
+              ? Boolean(wallet.publicKey && userTotalUnclaimed > 0)
+              : simUnclaimedSalt > 0
+          }
+          syncing={claiming}
+          onClaim={mode === "live" ? () => void handleLiveClaim() : handleSimClaim}
+        />
+      </aside>
+    </main>
+  );
+}

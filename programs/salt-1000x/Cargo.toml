@@ -1,0 +1,22 @@
+[package]
+name = "salt-1000x"
+version = "0.1.0"
+description = "SALT 1000x — Isolated 10x–1000x Pyth Perps + ORE-style $SALT Mining on Solana"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "salt_1000x"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+
+[dependencies]
+anchor-lang = { version = "0.31.1", features = ["init-if-needed"] }
+anchor-spl = "0.31.1"
+bytemuck = { version = "1.19", features = ["derive"] }

@@ -14,6 +14,7 @@ export const dynamic = "force-dynamic";
 
 const SALT_DECIMALS = 1_000_000;
 const USDC_DECIMALS = 1_000_000;
+const ACC_PRECISION = 1_000_000_000_000n;
 const GLOBAL_CONFIG_SIZE = 622;
 const MARKET_SIZE = 73;
 const POSITION_SIZE = 222;
@@ -33,14 +34,26 @@ function readU128(buf: Buffer, off: number): bigint {
 
 function decodeConfig(data: Buffer) {
   if (data.length < GLOBAL_CONFIG_SIZE) return null;
-  const emissionPerSlot = Number(readU64(data, 272));
-  const roundSlots = Number(readU64(data, 280));
-  const motherlodePerRoundSalt = Number(readU64(data, 400)) / SALT_DECIMALS;
+  const maxSupplyRaw = readU64(data, 264);
+  const emissionPerSlotRaw = readU64(data, 272);
+  const roundSlotsRaw = readU64(data, 280);
+  const minHoldSlotsRaw = readU64(data, 296);
+  const motherlodePerRoundRaw = readU64(data, 400);
   const refiningFeeBps = Number(readU64(data, 408));
   const lpLiquidityUsdc = Number(readU64(data, 416)) / USDC_DECIMALS;
   const lockedPayoutUsdc = Number(readU64(data, 424)) / USDC_DECIMALS;
-  const motherlodeUnminted = Number(readU64(data, 504)) / SALT_DECIMALS;
-  const motherlodeVault = Number(readU64(data, 512)) / SALT_DECIMALS;
+  const lastEmissionSlot = Number(readU64(data, 432));
+  const lastRolledRoundRaw = readU64(data, 440);
+  const totalAllocatedRaw = readU64(data, 472);
+  const motherlodeUnmintedRaw = readU64(data, 504);
+  const motherlodeVaultRaw = readU64(data, 512);
+  const totalActiveWeightRaw = readU128(data, 520);
+  const accEmissionPerWeight = readU128(data, 536);
+  const accMlUnmintedPerWeight = readU128(data, 552);
+  const accMlVaultPerWeight = readU128(data, 568);
+
+  const emissionPerSlot = Number(emissionPerSlotRaw);
+  const roundSlots = Number(roundSlotsRaw);
 
   return {
     admin: new PublicKey(data.subarray(8, 40)).toBase58(),
@@ -50,31 +63,50 @@ function decodeConfig(data: Buffer) {
     feeVault: new PublicKey(data.subarray(168, 200)).toBase58(),
     saltMint: new PublicKey(data.subarray(200, 232)).toBase58(),
     motherlodeVault: new PublicKey(data.subarray(232, 264)).toBase58(),
-    maxSupplySalt: Number(readU64(data, 264)) / SALT_DECIMALS,
+    maxSupplySalt: Number(maxSupplyRaw) / SALT_DECIMALS,
     emissionPerMinSalt: (emissionPerSlot * 150) / SALT_DECIMALS,
     roundSlots,
     jackpotOddsDenom: Number(readU64(data, 288)),
-    minHoldSlots: Number(readU64(data, 296)),
+    minHoldSlots: Number(minHoldSlotsRaw),
     minMarginUsdc: Number(readU64(data, 352)) / USDC_DECIMALS,
     maxMarginUsdc: Number(readU64(data, 360)) / USDC_DECIMALS,
-    motherlodePerRoundSalt,
+    motherlodePerRoundSalt: Number(motherlodePerRoundRaw) / SALT_DECIMALS,
     refiningFeeBps,
     lpLiquidityUsdc,
     lockedPayoutUsdc,
     availableLpUsdc: Math.max(0, lpLiquidityUsdc - lockedPayoutUsdc),
-    lastRolledRound: Number(readU64(data, 440)),
+    lastRolledRound: Number(lastRolledRoundRaw),
     lastJackpotAmount: Number(readU64(data, 456)) / SALT_DECIMALS,
     motherlodeHits: Number(readU64(data, 464)),
+    totalAllocatedSalt: Number(totalAllocatedRaw) / SALT_DECIMALS,
     totalMintedSalt: Number(readU64(data, 480)) / SALT_DECIMALS,
     totalBurnedSalt: Number(readU64(data, 488)) / SALT_DECIMALS,
-    motherlodeSalt: motherlodeUnminted + motherlodeVault,
-    totalActiveWeight: Number(readU128(data, 520)) / USDC_DECIMALS,
+    motherlodeSalt:
+      Number(motherlodeUnmintedRaw + motherlodeVaultRaw) / SALT_DECIMALS,
+    totalActiveWeight: Number(totalActiveWeightRaw) / USDC_DECIMALS,
     totalVolumeUsdc: Number(readU128(data, 584)) / USDC_DECIMALS,
     totalTrades: Number(readU64(data, 600)),
     totalLiquidations: Number(readU64(data, 608)),
     minLeverage: data.readUInt16LE(616),
     maxLeverage: data.readUInt16LE(618),
     paused: data[620] === 1,
+    // Internal BigInt fields for live MasterChef slot projection (stripped before JSON response)
+    _raw: {
+      maxSupplyRaw,
+      emissionPerSlotRaw,
+      roundSlotsRaw,
+      minHoldSlotsRaw,
+      motherlodePerRoundRaw,
+      lastEmissionSlot,
+      lastRolledRoundRaw,
+      totalAllocatedRaw,
+      motherlodeUnmintedRaw,
+      motherlodeVaultRaw,
+      totalActiveWeightRaw,
+      accEmissionPerWeight,
+      accMlUnmintedPerWeight,
+      accMlVaultPerWeight,
+    },
   };
 }
 
@@ -110,12 +142,116 @@ function decodePosition(data: Buffer) {
     unclaimedSalt:
       (Number(readU64(data, 189)) + Number(readU64(data, 197))) / SALT_DECIMALS,
     totalClaimedSalt: Number(readU64(data, 205)) / SALT_DECIMALS,
+    // Internal BigInt fields for live MasterChef slot projection (stripped before JSON response)
+    _raw: {
+      miningWeightRaw: readU128(data, 93),
+      emissionDebt: readU128(data, 125),
+      mlUnmintedDebt: readU128(data, 141),
+      mlVaultDebt: readU128(data, 157),
+    },
   };
 }
 
 type DecodedConfig = ReturnType<typeof decodeConfig>;
 type DecodedMarket = ReturnType<typeof decodeMarket>;
 type DecodedPos = NonNullable<ReturnType<typeof decodePosition>>;
+
+function projectState(
+  cfg: DecodedConfig,
+  positions: DecodedPos[],
+  currentSlot: number
+) {
+  if (!cfg) {
+    return {
+      publicConfig: null,
+      projectedPositions: positions.map(({ _raw: _drop, ...rest }) => ({
+        ...rest,
+        claimableNowSalt: rest.unclaimedSalt,
+      })),
+    };
+  }
+
+  const { _raw: raw, ...baseConfig } = cfg;
+  const deltaSlots =
+    currentSlot > raw.lastEmissionSlot
+      ? BigInt(currentSlot - raw.lastEmissionSlot)
+      : 0n;
+  const remainingCap =
+    raw.maxSupplyRaw > raw.totalAllocatedRaw
+      ? raw.maxSupplyRaw - raw.totalAllocatedRaw
+      : 0n;
+  const rawEmitted = deltaSlots * raw.emissionPerSlotRaw;
+  const emittedRaw =
+    raw.totalActiveWeightRaw > 0n
+      ? rawEmitted < remainingCap
+        ? rawEmitted
+        : remainingCap
+      : 0n;
+  const projAccEmission =
+    raw.totalActiveWeightRaw > 0n
+      ? raw.accEmissionPerWeight +
+        (emittedRaw * ACC_PRECISION) / raw.totalActiveWeightRaw
+      : raw.accEmissionPerWeight;
+
+  const currentRoundBig =
+    raw.roundSlotsRaw > 0n ? BigInt(currentSlot) / raw.roundSlotsRaw : 0n;
+  const completedRounds =
+    currentRoundBig > raw.lastRolledRoundRaw
+      ? currentRoundBig - raw.lastRolledRoundRaw
+      : 0n;
+  const capAfterEm = remainingCap > emittedRaw ? remainingCap - emittedRaw : 0n;
+  const rawMl = completedRounds * raw.motherlodePerRoundRaw;
+  const mlAddRaw = rawMl < capAfterEm ? rawMl : capAfterEm;
+
+  const publicConfig = {
+    ...baseConfig,
+    motherlodeSalt:
+      Number(raw.motherlodeUnmintedRaw + raw.motherlodeVaultRaw + mlAddRaw) /
+      SALT_DECIMALS,
+    totalAllocatedSalt:
+      Number(raw.totalAllocatedRaw + emittedRaw + mlAddRaw) / SALT_DECIMALS,
+  };
+
+  const projectedPositions = positions.map((p) => {
+    const { _raw: pRaw, ...rest } = p;
+    if (p.isOpen && pRaw.miningWeightRaw > 0n) {
+      const liveEm =
+        projAccEmission > pRaw.emissionDebt
+          ? (pRaw.miningWeightRaw * (projAccEmission - pRaw.emissionDebt)) /
+            ACC_PRECISION
+          : 0n;
+      const liveMlU =
+        raw.accMlUnmintedPerWeight > pRaw.mlUnmintedDebt
+          ? (pRaw.miningWeightRaw *
+              (raw.accMlUnmintedPerWeight - pRaw.mlUnmintedDebt)) /
+            ACC_PRECISION
+          : 0n;
+      const liveMlV =
+        raw.accMlVaultPerWeight > pRaw.mlVaultDebt
+          ? (pRaw.miningWeightRaw *
+              (raw.accMlVaultPerWeight - pRaw.mlVaultDebt)) /
+            ACC_PRECISION
+          : 0n;
+      const roundPendingSalt =
+        p.roundPendingSalt + Number(liveEm + liveMlU + liveMlV) / SALT_DECIMALS;
+      const vested = currentSlot - p.openedSlot >= cfg.minHoldSlots;
+      const claimableNowSalt =
+        p.unclaimedSalt + (vested ? roundPendingSalt : 0);
+      return {
+        ...rest,
+        roundPendingSalt,
+        claimableNowSalt,
+      };
+    }
+
+    return {
+      ...rest,
+      claimableNowSalt: p.unclaimedSalt,
+    };
+  });
+
+  return { publicConfig, projectedPositions };
+}
 
 const g = globalThis as unknown as {
   __salt1000xCache?: {
@@ -182,7 +318,7 @@ export async function GET(req: NextRequest) {
 
     let walletUsdc = 0;
     let walletSol = 0;
-    let userPositions: DecodedPos[] = [];
+    let rawUserPositions: DecodedPos[] = [];
 
     if (ownerPk) {
       const [usdcAta] = PublicKey.findProgramAddressSync(
@@ -201,13 +337,24 @@ export async function GET(req: NextRequest) {
       walletUsdc =
         usdcRes.status === "fulfilled" ? Number(usdcRes.value.value.uiAmount ?? 0) : 0;
       if (posInfos.status === "fulfilled") {
-        userPositions = posInfos.value
+        rawUserPositions = posInfos.value
           .map((i) => (i ? decodePosition(i.data) : null))
           .filter((p): p is DecodedPos => Boolean(p));
       }
     }
 
-    const roundSlots = base.config?.roundSlots || 150;
+    const { publicConfig, projectedPositions: projectedMiners } = projectState(
+      base.config,
+      base.positions,
+      base.slot
+    );
+    const { projectedPositions: userPositions } = projectState(
+      base.config,
+      rawUserPositions,
+      base.slot
+    );
+
+    const roundSlots = publicConfig?.roundSlots || 150;
     const currentRound = Math.floor(base.slot / roundSlots);
     const roundSecondsLeft = Math.max(
       0,
@@ -216,18 +363,18 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       deployed: base.deployed,
-      initialized: Boolean(base.config),
+      initialized: Boolean(publicConfig),
       currentSlot: base.slot,
       currentRound,
       roundSecondsLeft,
       programId: SALT_1000X_PROGRAM_ID.toBase58(),
-      config: base.config,
+      config: publicConfig,
       markets: base.markets,
       market: base.markets[marketId] ?? null,
       walletUsdc,
       walletSol,
       userPositions,
-      miners: base.positions
+      miners: projectedMiners
         .filter((p) => p.marketId === marketId)
         .sort((a, b) => b.notionalUsdc - a.notionalUsdc)
         .slice(0, 12),

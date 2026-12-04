@@ -61,6 +61,7 @@ type OnChainPosition = {
   openedTs: number;
   roundPendingSalt: number;
   unclaimedSalt: number;
+  claimableNowSalt?: number;
   totalClaimedSalt: number;
 };
 
@@ -89,6 +90,7 @@ type OnChainState = {
     availableLpUsdc: number;
     motherlodeHits: number;
     lastJackpotAmount: number;
+    totalAllocatedSalt?: number;
     totalMintedSalt: number;
     totalBurnedSalt: number;
     motherlodeSalt: number;
@@ -163,6 +165,8 @@ export default function Salt1000xTrade() {
   const [msg, setMsg] = useState<{ text: string; warn: boolean } | null>(null);
   const [sig, setSig] = useState("");
   const [saltState, setSaltState] = useState<OnChainState | null>(null);
+  const [lastStateAtMs, setLastStateAtMs] = useState(() => Date.now());
+  const [liveTickNowMs, setLiveTickNowMs] = useState(() => Date.now());
 
   const [simPos, setSimPos] = useState<{
     marketId: number;
@@ -369,6 +373,9 @@ export default function Salt1000xTrade() {
       });
       if (!res.ok) return;
       setSaltState((await res.json()) as OnChainState);
+      const t = Date.now();
+      setLastStateAtMs(t);
+      setLiveTickNowMs(t);
     } catch {
       // Keep prior state
     }
@@ -486,6 +493,12 @@ export default function Salt1000xTrade() {
     liveOpenPositions.find((p) => p.marketId === selectedId) ??
     liveOpenPositions[0] ??
     null;
+
+  useEffect(() => {
+    if (mode !== "live" || liveOpenPositions.length === 0) return;
+    const id = setInterval(() => setLiveTickNowMs(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [mode, liveOpenPositions.length]);
 
   async function resolvePythPull(
     marketId: number,
@@ -717,9 +730,12 @@ export default function Salt1000xTrade() {
     setMsg(null);
     setSig("");
     try {
+      const claimPos = (saltState.userPositions ?? []).find(
+        (p) => (p.claimableNowSalt ?? p.unclaimedSalt) > 0
+      );
       const ix = buildClaimSaltIx({
         owner: wallet.publicKey,
-        marketId: activeLivePos?.marketId ?? selectedId,
+        marketId: claimPos?.marketId ?? activeLivePos?.marketId ?? selectedId,
         saltMint: new PublicKey(saltState.config.saltMint),
         motherlodeVault: new PublicKey(saltState.config.motherlodeVault),
       });
@@ -825,7 +841,7 @@ export default function Salt1000xTrade() {
 
   const holdSec =
     mode === "live" && activeLivePos && activeLivePos.openedTs > 0
-      ? Math.max(0, Math.floor(Date.now() / 1000) - activeLivePos.openedTs)
+      ? Math.max(0, Math.floor(liveTickNowMs / 1000) - activeLivePos.openedTs)
       : mode === "sim" && simPos
       ? Math.max(0, Math.floor((nowMs - simPos.openedAtMs) / 1000))
       : 0;
@@ -836,14 +852,24 @@ export default function Salt1000xTrade() {
     { id: "backpack", label: "Backpack" },
   ];
 
-  const userTotalUnclaimed = (saltState?.userPositions ?? []).reduce(
-    (s, p) => s + p.unclaimedSalt,
+  const userTotalClaimableNow = (saltState?.userPositions ?? []).reduce(
+    (s, p) => s + (p.claimableNowSalt ?? p.unclaimedSalt),
     0
   );
   const userTotalClaimed = (saltState?.userPositions ?? []).reduce(
     (s, p) => s + p.totalClaimedSalt,
     0
   );
+  const ratePerMin = preview.saltPerHour / 60;
+  const elapsedSinceFetchSec = activeLivePos
+    ? Math.max(0, Math.min(10, (liveTickNowMs - lastStateAtMs) / 1000))
+    : 0;
+  const livePerSec = activeLivePos ? ratePerMin / 60 : 0;
+  const liveDisplayPending =
+    (activeLivePos?.roundPendingSalt ?? 0) + elapsedSinceFetchSec * livePerSec;
+  const liveVested = Boolean(activeLivePos && holdSec >= MIN_HOLD_SECONDS);
+  const liveDisplayClaimable =
+    userTotalClaimableNow + (liveVested ? elapsedSinceFetchSec * livePerSec : 0);
 
   return (
     <main className="ex">
@@ -1050,10 +1076,10 @@ export default function Salt1000xTrade() {
               <dd className="num">${(netMargin + maxProfitUsd).toFixed(2)}</dd>
             </div>
             <div>
-              <dt>Mining boost / rate</dt>
+              <dt>Round share (1m)</dt>
               <dd className="num up">
                 {preview.leverageMultiplier.toFixed(1)}x ·{" "}
-                {preview.saltPerHour.toFixed(2)} SALT/hr
+                {ratePerMin.toFixed(3)} SALT/min
               </dd>
             </div>
           </dl>
@@ -1280,13 +1306,11 @@ export default function Salt1000xTrade() {
           active={mode === "live" ? Boolean(activeLivePos) : Boolean(simPos)}
           holdSec={holdSec}
           minHoldSec={MIN_HOLD_SECONDS}
-          ratePerHr={preview.saltPerHour}
+          ratePerMin={ratePerMin}
           levBoost={preview.leverageMultiplier}
           oiBoost={preview.oiMultiplier}
-          pendingSalt={
-            mode === "live" ? activeLivePos?.roundPendingSalt ?? 0 : simPendingSalt
-          }
-          unclaimedSalt={mode === "live" ? userTotalUnclaimed : simUnclaimedSalt}
+          pendingSalt={mode === "live" ? liveDisplayPending : simPendingSalt}
+          unclaimedSalt={mode === "live" ? liveDisplayClaimable : simUnclaimedSalt}
           claimedSalt={mode === "live" ? userTotalClaimed : simClaimedSalt}
           motherlodeSalt={
             mode === "live"
@@ -1314,7 +1338,7 @@ export default function Salt1000xTrade() {
           emissionPerMinSalt={saltState?.config?.emissionPerMinSalt ?? 1.0}
           canClaim={
             mode === "live"
-              ? Boolean(wallet.publicKey && userTotalUnclaimed > 0)
+              ? Boolean(wallet.publicKey && liveDisplayClaimable > 0)
               : simUnclaimedSalt > 0
           }
           syncing={claiming}

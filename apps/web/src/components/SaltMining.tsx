@@ -11,9 +11,9 @@ export interface Miner1000xRow {
 }
 
 const DEMO_MINERS = [
-  { who: "7xKpQ2mVd8sLr4TbWn6cYhJ3Fae", tag: "1000x Short · $10k", saltHr: 28.4 },
-  { who: "you", tag: "Active position", saltHr: 0 },
-  { who: "9QeRf5HkTz2wMa7NpXc4vBuLw2", tag: "Busted 500x · kept 100%", saltHr: 12.1 },
+  { who: "7xKpQ2mVd8sLr4TbWn6cYhJ3Fae", tag: "1000x Short · $10k", saltMin: 0.65 },
+  { who: "you", tag: "Active position", saltMin: 0 },
+  { who: "9QeRf5HkTz2wMa7NpXc4vBuLw2", tag: "Busted 500x · kept 100%", saltMin: 0.35 },
 ];
 
 const shortAddr = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
@@ -28,7 +28,7 @@ export default function SaltMining({
   active,
   holdSec,
   minHoldSec,
-  ratePerHr,
+  ratePerMin,
   levBoost,
   oiBoost,
   pendingSalt,
@@ -57,7 +57,7 @@ export default function SaltMining({
   active: boolean;
   holdSec: number;
   minHoldSec: number;
-  ratePerHr: number;
+  ratePerMin: number;
   levBoost: number;
   oiBoost: number;
   pendingSalt: number;
@@ -98,9 +98,9 @@ export default function SaltMining({
 
         <dl className="sum">
           <div>
-            <dt>Status / Your rate</dt>
+            <dt>Your round share</dt>
             <dd className="num">
-              {active ? `${ratePerHr.toFixed(2)} SALT/hr` : "Flat"}
+              {active ? `${ratePerMin.toFixed(3)} SALT / min` : "Flat"}
             </dd>
           </div>
           <div>
@@ -108,7 +108,7 @@ export default function SaltMining({
             <dd className="num">{pendingSalt.toFixed(4)} SALT</dd>
           </div>
           <div>
-            <dt>Unclaimed ({100 - Math.round(refiningFeeBps / 100)}% refined)</dt>
+            <dt>Claimable now ({100 - Math.round(refiningFeeBps / 100)}% net)</dt>
             <dd className="num">{unclaimedSalt.toFixed(4)} SALT</dd>
           </div>
           <div>
@@ -130,7 +130,11 @@ export default function SaltMining({
           disabled={!canClaim || syncing}
           onClick={onClaim}
         >
-          {syncing ? "Claiming…" : `Claim SALT (-${Math.round(refiningFeeBps / 100)}% to ML)`}
+          {syncing
+            ? "Claiming…"
+            : canClaim
+            ? `Claim ${(unclaimedSalt * (1 - refiningFeeBps / 10_000)).toFixed(3)} SALT`
+            : `Claim SALT (-${Math.round(refiningFeeBps / 100)}% to ML)`}
         </button>
 
         {mode === "live" && onChainInitialized ? (
@@ -151,7 +155,7 @@ export default function SaltMining({
                       })}
                     </span>
                   </div>
-                  <span className="num">{m.roundPendingSalt.toFixed(2)}</span>
+                  <span className="num">{m.roundPendingSalt.toFixed(3)} SALT</span>
                 </li>
               ))}
             </ul>
@@ -169,7 +173,7 @@ export default function SaltMining({
           <ul className="miners">
             {DEMO_MINERS.map((m) => {
               const who = m.who === "you" ? me : m.who;
-              const hr = m.who === "you" ? ratePerHr : m.saltHr;
+              const minRate = m.who === "you" ? ratePerMin : m.saltMin;
               return (
                 <li key={m.who}>
                   <Avatar address={who} />
@@ -186,7 +190,7 @@ export default function SaltMining({
                         : m.tag}
                     </span>
                   </div>
-                  <span className="num">{hr.toFixed(1)}</span>
+                  <span className="num">{minRate.toFixed(2)}/m</span>
                 </li>
               );
             })}

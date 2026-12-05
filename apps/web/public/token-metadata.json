@@ -1,13 +1,14 @@
 {
-  "name": "SALT 1000x",
+  "name": "SALT",
   "symbol": "SALT",
-  "description": "Isolated 10x–1000x Pyth-oracle perpetuals + ORE-style Proof-of-Skin-in-the-Game $SALT mining. 0% premine, 3,000,000 cap, 1-in-250 Motherlode jackpot funded by trading fees.",
-  "image": "https://salt.trade/salt-logo.svg",
+  "description": "Proof of Skin in the Game on Solana. Discrete 1-minute ORE-style $SALT blocks mined via isolated 500x–1000x Pyth perps. 0% premine, 3,000,000 cap, 1-in-250 Motherlode.",
+  "image": "https://raw.githubusercontent.com/EchoWebLV/salt-1000x/main/apps/web/public/salt-logo.png",
   "external_url": "https://salt.trade",
   "attributes": [
     { "trait_type": "Premine", "value": "0%" },
     { "trait_type": "Max Supply", "value": "3,000,000 SALT" },
-    { "trait_type": "Leverage", "value": "10x – 1000x" },
+    { "trait_type": "Leverage", "value": "500x – 1000x" },
+    { "trait_type": "Block Emission", "value": "1.0 SALT / 1-min block" },
     { "trait_type": "Buyback Split", "value": "50% Burn / 40% Motherlode / 10% Ops" }
   ]
 }

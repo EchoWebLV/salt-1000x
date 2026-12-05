@@ -227,7 +227,7 @@ async function main() {
         ],
         data: Buffer.concat([
           disc("create_salt_metadata"),
-          borshString("SALT 1000x"),
+          borshString("SALT"),
           borshString("SALT"),
           borshString(args["metadata-uri"]),
           Buffer.from([1]),

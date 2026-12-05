@@ -46,12 +46,12 @@ h2 { font-size: 16px; font-weight: 800; margin: 0; }
   grid-template-columns: minmax(0, 1fr);
   grid-template-areas: "nav" "market" "chart" "side" "tabs" "mine";
 }
-.nav { grid-area: nav; }
-.market { grid-area: market; }
-.chartbox { grid-area: chart; }
-.side { grid-area: side; }
-.tabs { grid-area: tabs; }
-.minecol { grid-area: mine; }
+.ex > .nav { grid-area: nav; }
+.ex > .market { grid-area: market; }
+.ex > .chartbox { grid-area: chart; }
+.ex > .side { grid-area: side; }
+.ex > .tabs { grid-area: tabs; }
+.ex > .minecol { grid-area: mine; }
 .side, .minecol { display: grid; gap: var(--s3); align-content: start; min-width: 0; }
 @media (min-width: 1024px) {
   .ex {
@@ -73,7 +73,7 @@ h2 { font-size: 16px; font-weight: 800; margin: 0; }
   .minecol .round { grid-row: auto; }
 }
 
-.nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); min-height: 52px; padding: var(--s2) 0; }
+.nav { width: 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); min-height: 52px; padding: var(--s2) 0; }
 .nav-left { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4) var(--s5); }
 .brand-link { display: inline-flex; align-items: center; text-decoration: none; }
 .navlinks { display: flex; align-items: center; gap: var(--s1); }
@@ -181,11 +181,13 @@ td .ghost { padding: var(--s1) var(--s3); }
 .big { margin: 0; font-size: 28px; font-weight: 600; }
 
 /* ORE-style multipage layout & components */
-.page { display: grid; gap: var(--s4); max-width: 1120px; margin: 0 auto; padding: var(--s2) var(--s4) var(--s6); }
-.page.prose { max-width: 820px; }
+.page { display: flex; flex-direction: column; gap: var(--s4); width: 100%; max-width: 1600px; margin: 0 auto; padding: var(--s2) var(--s4) var(--s6); }
 @media (min-width: 1024px) {
   .page { padding: var(--s2) var(--s5) var(--s6); }
 }
+.page-body { width: 100%; max-width: 1200px; margin: 0 auto; display: grid; gap: var(--s4); }
+.page-body.prose { max-width: 820px; }
+.kpi-label { font-size: 13px; color: var(--muted); }
 
 .hero { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--s3); padding: var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }
 .hero h1 { margin: 0; font-size: 28px; font-weight: 800; line-height: 1.15; letter-spacing: -0.02em; }

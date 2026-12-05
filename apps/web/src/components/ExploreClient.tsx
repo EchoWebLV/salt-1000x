@@ -148,167 +148,100 @@ export default function ExploreClient() {
     <main className="page">
       <SiteNav />
 
-      <div className="hero">
-        <div>
-          <h1>Explore</h1>
-          <p>
-            Live Solana Mainnet telemetry, cross-market miner leaderboard, and
-            verified on-chain protocol vaults.
-          </p>
-        </div>
-        <span className="pill num">
-          Round #{(state?.currentRound ?? 0).toLocaleString("en-US")} · 00:{secStr} ·{" "}
-          {(cfg?.emissionPerMinSalt ?? 1).toFixed(1)} SALT/min
-        </span>
-      </div>
-
-      <section className="kpis" aria-label="Protocol KPIs" style={{ padding: 0, background: "none", border: 0 }}>
-        <section className="kpi">
-          <dt>Supply Mined / Cap</dt>
-          <p className="big num">{allocated.toFixed(2)} SALT</p>
-          <div className="bar" aria-hidden>
-            <span style={{ width: `${Math.max(supplyPct, allocated > 0 ? 1.5 : 0)}%` }} />
+      <div className="page-body">
+        <div className="hero">
+          <div>
+            <h1>Explore</h1>
+            <p>
+              Live Solana Mainnet telemetry, cross-market miner leaderboard, and
+              verified on-chain protocol vaults.
+            </p>
           </div>
-          <p className="fine num">
-            {(cfg?.totalMintedSalt ?? 0).toFixed(2)} minted · {(cap / 1_000_000).toFixed(1)}M hard cap
-          </p>
-        </section>
-
-        <section className="kpi">
-          <dt>Motherlode Pool</dt>
-          <p className="big num">{(cfg?.motherlodeSalt ?? 0).toFixed(2)} SALT</p>
-          <p className="fine num">
-            +{(cfg?.motherlodePerRoundSalt ?? 0.2).toFixed(1)}/min · 1 in {cfg?.jackpotOddsDenom ?? 250} ·{" "}
-            {cfg?.motherlodeHits ?? 0} hits
-          </p>
-        </section>
-
-        <section className="kpi">
-          <dt>Burned Forever</dt>
-          <p className="big num up">{(cfg?.totalBurnedSalt ?? 0).toFixed(2)} SALT</p>
-          <p className="fine">50% of protocol buybacks permanently removed from supply.</p>
-        </section>
-
-        <section className="kpi">
-          <dt>LP Vault &amp; Volume</dt>
-          <p className="big num">${(cfg?.availableLpUsdc ?? 0).toFixed(2)}</p>
-          <p className="fine num">
-            ${(cfg?.lpLiquidityUsdc ?? 0).toFixed(2)} total LP · $
-            {Math.round(cfg?.totalVolumeUsdc ?? 0).toLocaleString("en-US")} vol ·{" "}
-            {cfg?.totalTrades ?? 0} trades / {cfg?.totalLiquidations ?? 0} busts
-          </p>
-        </section>
-      </section>
-
-      <section className="card" aria-label="Live Markets">
-        <div className="row">
-          <h2>Pyth Perpetual Markets</h2>
-          <span className="fine">Isolated $1–$50 margin · 10x max payout</span>
+          <span className="pill num">
+            Round #{(state?.currentRound ?? 0).toLocaleString("en-US")} · 00:{secStr} ·{" "}
+            {(cfg?.emissionPerMinSalt ?? 1).toFixed(1)} SALT/min
+          </span>
         </div>
-        <div className="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Market</th>
-                <th className="r">Pyth Mark</th>
-                <th className="r">Max Lev</th>
-                <th className="r">Long OI</th>
-                <th className="r">Short OI</th>
-                <th className="r">Open Pos</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {PYTH_MARKETS.map((m) => {
-                const px = prices.find((p) => p.id === m.id)?.price ?? m.fallbackPrice;
-                const onchain = state?.markets?.[m.id];
-                return (
-                  <tr key={m.id}>
-                    <td>
-                      <b>{m.symbol}/USD</b>{" "}
-                      <span className="muted">{m.displayName}</span>
-                    </td>
-                    <td className="r num">${fmtPx(px)}</td>
-                    <td className="r num up">{onchain?.maxLeverage ?? m.maxLeverage}x</td>
-                    <td className="r num">
-                      ${Math.round(onchain?.totalLongOiUsd ?? 0).toLocaleString("en-US")}
-                    </td>
-                    <td className="r num">
-                      ${Math.round(onchain?.totalShortOiUsd ?? 0).toLocaleString("en-US")}
-                    </td>
-                    <td className="r num">{onchain?.activePositions ?? 0}</td>
-                    <td className="r">
-                      <Link href="/" className="btn-link">
-                        Trade
-                      </Link>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
 
-      <section className="card" aria-label="Miner Leaderboard">
-        <div className="row">
-          <h2>Miner Leaderboard</h2>
-          <span className="fine num">{leaderboard.length} on-chain miners</span>
+        <div className="kpis" role="region" aria-label="Protocol KPIs">
+          <section className="kpi">
+            <span className="kpi-label">Supply Mined / Cap</span>
+            <p className="big num">{allocated.toFixed(2)} SALT</p>
+            <div className="bar" aria-hidden>
+              <span style={{ width: `${Math.max(supplyPct, allocated > 0 ? 1.5 : 0)}%` }} />
+            </div>
+            <p className="fine num">
+              {(cfg?.totalMintedSalt ?? 0).toFixed(2)} minted · {(cap / 1_000_000).toFixed(1)}M hard cap
+            </p>
+          </section>
+
+          <section className="kpi">
+            <span className="kpi-label">Motherlode Pool</span>
+            <p className="big num">{(cfg?.motherlodeSalt ?? 0).toFixed(2)} SALT</p>
+            <p className="fine num">
+              +{(cfg?.motherlodePerRoundSalt ?? 0.2).toFixed(1)}/min · 1 in {cfg?.jackpotOddsDenom ?? 250} ·{" "}
+              {cfg?.motherlodeHits ?? 0} hits
+            </p>
+          </section>
+
+          <section className="kpi">
+            <span className="kpi-label">Burned Forever</span>
+            <p className="big num up">{(cfg?.totalBurnedSalt ?? 0).toFixed(2)} SALT</p>
+            <p className="fine">50% of protocol buybacks permanently removed from supply.</p>
+          </section>
+
+          <section className="kpi">
+            <span className="kpi-label">LP Vault &amp; Volume</span>
+            <p className="big num">${(cfg?.availableLpUsdc ?? 0).toFixed(2)}</p>
+            <p className="fine num">
+              ${(cfg?.lpLiquidityUsdc ?? 0).toFixed(2)} total LP · $
+              {Math.round(cfg?.totalVolumeUsdc ?? 0).toLocaleString("en-US")} vol ·{" "}
+              {cfg?.totalTrades ?? 0} trades / {cfg?.totalLiquidations ?? 0} busts
+            </p>
+          </section>
         </div>
-        {!leaderboard.length ? (
-          <p className="fine">No miners recorded yet on-chain.</p>
-        ) : (
+
+        <section className="card" aria-label="Live Markets">
+          <div className="row">
+            <h2>Pyth Perpetual Markets</h2>
+            <span className="fine">Isolated $1–$50 margin · 10x max payout</span>
+          </div>
           <div className="scroll">
             <table>
               <thead>
                 <tr>
-                  <th>#</th>
-                  <th>Miner</th>
-                  <th>Position</th>
-                  <th className="r">Round Pending</th>
-                  <th className="r">Claimable</th>
-                  <th className="r">Claimed</th>
-                  <th className="r">Total Mined</th>
+                  <th>Market</th>
+                  <th className="r">Pyth Mark</th>
+                  <th className="r">Max Lev</th>
+                  <th className="r">Long OI</th>
+                  <th className="r">Short OI</th>
+                  <th className="r">Open Pos</th>
+                  <th />
                 </tr>
               </thead>
               <tbody>
-                {leaderboard.map((m, idx) => {
-                  const sym =
-                    PYTH_MARKETS.find((x) => x.id === m.marketId)?.symbol ?? `#${m.marketId}`;
-                  const totalMined =
-                    m.totalClaimedSalt + m.unclaimedSalt + m.roundPendingSalt;
+                {PYTH_MARKETS.map((m) => {
+                  const px = prices.find((p) => p.id === m.id)?.price ?? m.fallbackPrice;
+                  const onchain = state?.markets?.[m.id];
                   return (
-                    <tr key={`${m.owner}-${m.marketId}`}>
-                      <td className="num muted">{idx + 1}</td>
+                    <tr key={m.id}>
                       <td>
-                        <span className="miner-cell">
-                          <Avatar address={m.owner} size={28} />
-                          <a
-                            href={solscanAcc(m.owner)}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="num"
-                          >
-                            {shortAddr(m.owner)}
-                          </a>
-                        </span>
+                        <b>{m.symbol}/USD</b>{" "}
+                        <span className="muted">{m.displayName}</span>
                       </td>
-                      <td>
-                        {m.isOpen ? (
-                          <span className={`pill ${m.isLong ? "up" : "down"}`}>
-                            {m.leverage}x {m.isLong ? "Long" : "Short"} {sym}
-                          </span>
-                        ) : (
-                          <span className="pill muted">Idle · {sym}</span>
-                        )}
-                      </td>
-                      <td className="r num">{m.roundPendingSalt.toFixed(4)}</td>
+                      <td className="r num">${fmtPx(px)}</td>
+                      <td className="r num up">{onchain?.maxLeverage ?? m.maxLeverage}x</td>
                       <td className="r num">
-                        {(m.claimableNowSalt ?? m.unclaimedSalt).toFixed(4)}
+                        ${Math.round(onchain?.totalLongOiUsd ?? 0).toLocaleString("en-US")}
                       </td>
-                      <td className="r num up">{m.totalClaimedSalt.toFixed(4)}</td>
                       <td className="r num">
-                        <b>{totalMined.toFixed(4)} SALT</b>
+                        ${Math.round(onchain?.totalShortOiUsd ?? 0).toLocaleString("en-US")}
+                      </td>
+                      <td className="r num">{onchain?.activePositions ?? 0}</td>
+                      <td className="r">
+                        <Link href="/" className="btn-link">
+                          Trade
+                        </Link>
                       </td>
                     </tr>
                   );
@@ -316,30 +249,99 @@ export default function ExploreClient() {
               </tbody>
             </table>
           </div>
-        )}
-      </section>
+        </section>
 
-      <section className="card" aria-label="Verified Contracts">
-        <div className="row">
-          <h2>Mainnet Contracts</h2>
-          <span className="fine">Solana Mainnet-Beta · Immutable Accounts</span>
-        </div>
-        <div className="kv">
-          {contracts.map((c) => (
-            <div className="kv-row" key={c.label}>
-              <span className="muted">{c.label}</span>
-              <a
-                href={solscanAcc(c.addr)}
-                target="_blank"
-                rel="noreferrer"
-                className="num"
-              >
-                {c.addr}
-              </a>
+        <section className="card" aria-label="Miner Leaderboard">
+          <div className="row">
+            <h2>Miner Leaderboard</h2>
+            <span className="fine num">{leaderboard.length} on-chain miners</span>
+          </div>
+          {!leaderboard.length ? (
+            <p className="fine">No miners recorded yet on-chain.</p>
+          ) : (
+            <div className="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Miner</th>
+                    <th>Position</th>
+                    <th className="r">Round Pending</th>
+                    <th className="r">Claimable</th>
+                    <th className="r">Claimed</th>
+                    <th className="r">Total Mined</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {leaderboard.map((m, idx) => {
+                    const sym =
+                      PYTH_MARKETS.find((x) => x.id === m.marketId)?.symbol ?? `#${m.marketId}`;
+                    const totalMined =
+                      m.totalClaimedSalt + m.unclaimedSalt + m.roundPendingSalt;
+                    return (
+                      <tr key={`${m.owner}-${m.marketId}`}>
+                        <td className="num muted">{idx + 1}</td>
+                        <td>
+                          <span className="miner-cell">
+                            <Avatar address={m.owner} size={28} />
+                            <a
+                              href={solscanAcc(m.owner)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="num"
+                            >
+                              {shortAddr(m.owner)}
+                            </a>
+                          </span>
+                        </td>
+                        <td>
+                          {m.isOpen ? (
+                            <span className={`pill ${m.isLong ? "up" : "down"}`}>
+                              {m.leverage}x {m.isLong ? "Long" : "Short"} {sym}
+                            </span>
+                          ) : (
+                            <span className="pill muted">Idle · {sym}</span>
+                          )}
+                        </td>
+                        <td className="r num">{m.roundPendingSalt.toFixed(4)}</td>
+                        <td className="r num">
+                          {(m.claimableNowSalt ?? m.unclaimedSalt).toFixed(4)}
+                        </td>
+                        <td className="r num up">{m.totalClaimedSalt.toFixed(4)}</td>
+                        <td className="r num">
+                          <b>{totalMined.toFixed(4)} SALT</b>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
-          ))}
-        </div>
-      </section>
+          )}
+        </section>
+
+        <section className="card" aria-label="Verified Contracts">
+          <div className="row">
+            <h2>Mainnet Contracts</h2>
+            <span className="fine">Solana Mainnet-Beta · Immutable Accounts</span>
+          </div>
+          <div className="kv">
+            {contracts.map((c) => (
+              <div className="kv-row" key={c.label}>
+                <span className="muted">{c.label}</span>
+                <a
+                  href={solscanAcc(c.addr)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="num"
+                >
+                  {c.addr}
+                </a>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
     </main>
   );
 }

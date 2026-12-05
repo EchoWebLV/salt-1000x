@@ -223,20 +223,21 @@ export default function VaultClient() {
         }
       />
 
-      <div className="hero">
-        <div>
-          <h1>Vault &amp; Refining</h1>
-          <p>
-            Back 10x–1000x trader payouts via the counter-party USDC vault or claim
-            your refined $SALT mining rewards.
-          </p>
+      <div className="page-body">
+        <div className="hero">
+          <div>
+            <h1>Vault &amp; Refining</h1>
+            <p>
+              Back 10x–1000x trader payouts via the counter-party USDC vault or claim
+              your refined $SALT mining rewards.
+            </p>
+          </div>
+          <span className="pill num">
+            Motherlode: {(cfg?.motherlodeSalt ?? 0).toFixed(2)} SALT
+          </span>
         </div>
-        <span className="pill num">
-          Motherlode: {(cfg?.motherlodeSalt ?? 0).toFixed(2)} SALT
-        </span>
-      </div>
 
-      <div className="twocol">
+        <div className="twocol">
         <section className="card" aria-label="Counter-Party LP Vault">
           <div className="row">
             <h2>Counter-Party LP Vault</h2>
@@ -392,6 +393,7 @@ export default function VaultClient() {
             </div>
           </div>
         </section>
+        </div>
       </div>
     </main>
   );

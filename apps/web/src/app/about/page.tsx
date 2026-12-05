@@ -21,10 +21,11 @@ const SOLSCAN = "https://solscan.io/account";
 
 export default function AboutPage() {
   return (
-    <main className="page prose">
+    <main className="page">
       <SiteNav />
 
-      <div className="hero">
+      <div className="page-body prose">
+        <div className="hero">
         <div>
           <h1>Proof of Skin in the Game</h1>
           <p>
@@ -158,6 +159,7 @@ export default function AboutPage() {
           ))}
         </div>
       </section>
+      </div>
     </main>
   );
 }

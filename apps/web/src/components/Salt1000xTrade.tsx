@@ -13,11 +13,11 @@ import TickChart, { type Level } from "./TickChart";
 import SaltMining, { type Miner1000xRow } from "./SaltMining";
 import { pushTick } from "@/lib/phoenix-ticks";
 import {
-  DEFAULT_GLOBAL_EMISSION_SALT_PER_HR,
+  BLOCK_REWARD_SALT,
   OPEN_FEE_MARGIN_BPS,
   computeLiqPrice,
   computeUnrealizedPnl,
-  estimateSaltPerHour,
+  estimateBlockShare,
 } from "@/lib/salt-1000x-math";
 import {
   MAINNET_USDC_MINT,
@@ -29,6 +29,7 @@ import {
   buildClosePositionIx,
   buildDepositLpIx,
   buildOpenPositionIx,
+  buildSettleMinerRoundIx,
   deserializeIx,
   getClientRpcUrl,
   withPriorityFee,
@@ -59,6 +60,12 @@ type OnChainPosition = {
   liqPrice: number;
   openedSlot: number;
   openedTs: number;
+  pendingRoundId?: number;
+  pendingRoundWeight?: number;
+  pendingRoundEnded?: boolean;
+  needsRoundSettlement?: boolean;
+  roundSharePct?: number;
+  lastSettledRoundId?: number;
   roundPendingSalt: number;
   unclaimedSalt: number;
   claimableNowSalt?: number;
@@ -71,6 +78,17 @@ type OnChainState = {
   currentSlot: number;
   currentRound: number;
   roundSecondsLeft: number;
+  currentRoundData?: {
+    roundId: number;
+    startSlot: number;
+    endSlot: number;
+    totalWeight: number;
+    longWeight: number;
+    shortWeight: number;
+    minersCount: number;
+    blockRewardSalt: number;
+    settled: boolean;
+  };
   programId: string;
   walletUsdc: number;
   walletSol: number;
@@ -112,7 +130,7 @@ type OnChainState = {
   miners: Miner1000xRow[];
 };
 
-const LEVERAGES = [10, 50, 100, 250, 500, 1000];
+const LEVERAGES = [500, 600, 750, 900, 1000];
 const MARGINS = [1, 5, 10, 50];
 const MIN_HOLD_SECONDS = 60;
 const SIM_JACKPOT_ODDS = 250;
@@ -416,10 +434,11 @@ export default function Salt1000xTrade() {
   }, [lpOpen]);
 
   useEffect(() => {
-    if (lev > market.maxLeverage) setLev(market.maxLeverage);
+    if (lev < 500) setLev(500);
+    else if (lev > market.maxLeverage) setLev(market.maxLeverage);
   }, [market.maxLeverage, lev]);
 
-  // Real-time Sim ticker + auto-liquidation detector on live Pyth price ticks!
+  // Real-time Sim auto-liquidation detector on live Pyth/WS price ticks
   useEffect(() => {
     if (mode !== "sim") return;
     const id = setInterval(() => {
@@ -446,21 +465,10 @@ export default function Salt1000xTrade() {
         });
         setSimPos(null);
         setSimPendingSalt(0);
-        return;
       }
-
-      const est = estimateSaltPerHour({
-        marginUsd: simPos.marginUsd,
-        leverage: simPos.leverage,
-        isLong: simPos.isLong,
-        totalLongOiUsd: 45_000,
-        totalShortOiUsd: 35_000,
-        totalActiveWeight: saltState?.config?.totalActiveWeight ?? 0,
-      });
-      setSimPendingSalt((p) => p + est.saltPerHour / 3600);
-    }, 1000);
+    }, 250);
     return () => clearInterval(id);
-  }, [mode, simPos, simPendingSalt, saltState?.config?.totalActiveWeight]);
+  }, [mode, simPos, simPendingSalt]);
 
   const netMargin = margin * (1 - OPEN_FEE_MARGIN_BPS / 10_000);
   const notional = netMargin * lev;
@@ -471,18 +479,16 @@ export default function Salt1000xTrade() {
 
   const preview = useMemo(
     () =>
-      estimateSaltPerHour({
+      estimateBlockShare({
         marginUsd: margin,
         leverage: lev,
         isLong: side === "long",
         totalLongOiUsd: longOi,
         totalShortOiUsd: shortOi,
-        totalActiveWeight: saltState?.config?.totalActiveWeight ?? 0,
-        globalEmissionSaltPerHour: saltState?.config?.emissionPerMinSalt
-          ? saltState.config.emissionPerMinSalt * 60
-          : DEFAULT_GLOBAL_EMISSION_SALT_PER_HR,
+        roundTotalWeight: saltState?.currentRoundData?.totalWeight ?? 0,
+        blockRewardSalt: saltState?.currentRoundData?.blockRewardSalt ?? BLOCK_REWARD_SALT,
       }),
-    [margin, lev, side, longOi, shortOi, saltState?.config]
+    [margin, lev, side, longOi, shortOi, saltState?.currentRoundData]
   );
 
   const liveOpenPositions = useMemo(
@@ -536,22 +542,23 @@ export default function Salt1000xTrade() {
 
   async function executeWithPythPull(
     marketId: number,
-    buildTradeIx: (pythPriceUpdate: PublicKey) => TransactionInstruction
+    buildTradeIxs: (pythPriceUpdate: PublicKey) => TransactionInstruction | TransactionInstruction[]
   ): Promise<string> {
     const payer = wallet.publicKey!;
     const { pythPriceUpdate, postIxs, closeIxs, extraSigners } =
       await resolvePythPull(marketId, payer);
-    const tradeIx = buildTradeIx(pythPriceUpdate);
+    const built = buildTradeIxs(pythPriceUpdate);
+    const tradeIxs = Array.isArray(built) ? built : [built];
 
     if (postIxs.length === 0) {
       return wallet.signAndSendTransaction(
-        withPriorityFee(new Transaction().add(tradeIx)),
+        withPriorityFee(new Transaction().add(...tradeIxs), 400_000),
         connection
       );
     }
 
     const combined = withPriorityFee(
-      new Transaction().add(...postIxs, tradeIx, ...closeIxs),
+      new Transaction().add(...postIxs, ...tradeIxs, ...closeIxs),
       450_000
     );
     combined.feePayer = payer;
@@ -560,7 +567,7 @@ export default function Salt1000xTrade() {
 
     if (fitsAtomic) {
       const atomicTx = withPriorityFee(
-        new Transaction().add(...postIxs, tradeIx, ...closeIxs),
+        new Transaction().add(...postIxs, ...tradeIxs, ...closeIxs),
         450_000
       );
       return wallet.signAndSendTransaction(atomicTx, connection, extraSigners);
@@ -570,7 +577,7 @@ export default function Salt1000xTrade() {
     const postTx = withPriorityFee(new Transaction().add(...postIxs), 250_000);
     await wallet.signAndSendTransaction(postTx, connection, extraSigners);
     const tradeTx = withPriorityFee(
-      new Transaction().add(tradeIx, ...closeIxs),
+      new Transaction().add(...tradeIxs, ...closeIxs),
       350_000
     );
     return wallet.signAndSendTransaction(tradeTx, connection);
@@ -663,25 +670,77 @@ export default function Salt1000xTrade() {
     setMsg(null);
     setSig("");
     try {
+      const freshRes = await fetch(
+        `/api/salt/state?fresh=1&marketId=${market.id}&owner=${wallet.publicKey.toBase58()}`,
+        { cache: "no-store" }
+      );
+      const freshState = freshRes.ok
+        ? ((await freshRes.json()) as OnChainState)
+        : saltState;
+      const targetRoundId = freshState.currentRound;
+      const mktPos = (freshState.userPositions ?? []).find(
+        (p) => p.marketId === market.id
+      );
+
+      if (mktPos?.isOpen) {
+        setMsg({
+          text: `Position already open on ${market.symbol}. Close it first.`,
+          warn: true,
+        });
+        return;
+      }
+      if (
+        mktPos &&
+        (mktPos.pendingRoundId === targetRoundId ||
+          mktPos.lastSettledRoundId === targetRoundId)
+      ) {
+        setMsg({
+          text: `Already entered Block #${targetRoundId} on ${market.symbol} (max 1 entry/min). Next block in ${freshState.roundSecondsLeft}s.`,
+          warn: true,
+        });
+        return;
+      }
+
+      const preIxs: TransactionInstruction[] = [];
+      if (
+        mktPos?.pendingRoundId &&
+        mktPos.pendingRoundId > 0 &&
+        mktPos.pendingRoundId < targetRoundId &&
+        (mktPos.pendingRoundWeight ?? 0) > 0
+      ) {
+        preIxs.push(
+          buildSettleMinerRoundIx({
+            owner: wallet.publicKey!,
+            marketId: market.id,
+            roundId: mktPos.pendingRoundId,
+          })
+        );
+      }
+
       const usdcMint = new PublicKey(saltState.config.usdcMint || MAINNET_USDC_MINT);
-      const txid = await executeWithPythPull(market.id, (pythPk) =>
+      const txid = await executeWithPythPull(market.id, (pythPk) => [
+        ...preIxs,
         buildOpenPositionIx({
           owner: wallet.publicKey!,
           usdcMint,
           marketId: market.id,
+          roundId: targetRoundId,
           isLong: side === "long",
           marginUsdcRaw: BigInt(Math.round(margin * 1_000_000)),
           leverage: lev,
           pythPriceUpdate: pythPk,
-        })
-      );
+        }),
+      ]);
       setSig(txid);
       setMsg({
-        text: `Opened ${lev}x ${side.toUpperCase()} ${market.symbol} ($${Math.round(notional)} size).`,
+        text: `Entered Block #${targetRoundId}: ${lev}x ${side.toUpperCase()} ${market.symbol} ($${Math.round(notional)}).`,
         warn: false,
       });
       setLiveFeed((f) => [
-        { text: `Opened ${lev}x ${side.toUpperCase()} ${market.symbol} ($${margin})`, txSig: txid },
+        {
+          text: `Block #${targetRoundId}: ${lev}x ${side.toUpperCase()} ${market.symbol} ($${margin})`,
+          txSig: txid,
+        },
         ...f.slice(0, 7),
       ]);
       await fetchSaltState();
@@ -730,6 +789,15 @@ export default function Salt1000xTrade() {
     setMsg(null);
     setSig("");
     try {
+      const settleIxs = (saltState.userPositions ?? [])
+        .filter((p) => p.needsRoundSettlement && p.pendingRoundId && p.pendingRoundId > 0)
+        .map((p) =>
+          buildSettleMinerRoundIx({
+            owner: wallet.publicKey!,
+            marketId: p.marketId,
+            roundId: p.pendingRoundId!,
+          })
+        );
       const claimPos = (saltState.userPositions ?? []).find(
         (p) => (p.claimableNowSalt ?? p.unclaimedSalt) > 0
       );
@@ -740,7 +808,7 @@ export default function Salt1000xTrade() {
         motherlodeVault: new PublicKey(saltState.config.motherlodeVault),
       });
       const txid = await wallet.signAndSendTransaction(
-        withPriorityFee(new Transaction().add(ix)),
+        withPriorityFee(new Transaction().add(...settleIxs, ix)),
         connection
       );
       setSig(txid);
@@ -776,7 +844,7 @@ export default function Salt1000xTrade() {
       liqPrice: liq,
       openedAtMs: Date.now(),
     });
-    setSimPendingSalt(0);
+    setSimPendingSalt(preview.estBlockSalt);
     setSimMotherlode((m) => m + margin * 0.02);
     setMsg({
       text: `[SIM] Opened ${lev}x ${side.toUpperCase()} ${market.symbol} @ $${fmtPrice(market.price)} (Bust: $${fmtPrice(liq)}).`,
@@ -860,16 +928,10 @@ export default function Salt1000xTrade() {
     (s, p) => s + p.totalClaimedSalt,
     0
   );
-  const ratePerMin = preview.saltPerHour / 60;
-  const elapsedSinceFetchSec = activeLivePos
-    ? Math.max(0, Math.min(10, (liveTickNowMs - lastStateAtMs) / 1000))
-    : 0;
-  const livePerSec = activeLivePos ? ratePerMin / 60 : 0;
-  const liveDisplayPending =
-    (activeLivePos?.roundPendingSalt ?? 0) + elapsedSinceFetchSec * livePerSec;
-  const liveVested = Boolean(activeLivePos && holdSec >= MIN_HOLD_SECONDS);
-  const liveDisplayClaimable =
-    userTotalClaimableNow + (liveVested ? elapsedSinceFetchSec * livePerSec : 0);
+  const curRoundId = saltState?.currentRound ?? 0;
+  const anyThisRoundPos = (saltState?.userPositions ?? []).find(
+    (p) => p.pendingRoundId === curRoundId && curRoundId > 0
+  );
 
   return (
     <main className="ex">
@@ -1077,10 +1139,10 @@ export default function Salt1000xTrade() {
               <dd className="num">${(netMargin + maxProfitUsd).toFixed(2)}</dd>
             </div>
             <div>
-              <dt>Round share (1m)</dt>
+              <dt>Block #{curRoundId.toLocaleString("en-US")} share</dt>
               <dd className="num up">
                 {preview.leverageMultiplier.toFixed(1)}x ·{" "}
-                {ratePerMin.toFixed(3)} SALT/min
+                {preview.sharePct.toFixed(1)}% (~{preview.estBlockSalt.toFixed(3)} SALT)
               </dd>
             </div>
           </dl>
@@ -1110,8 +1172,9 @@ export default function Salt1000xTrade() {
           )}
 
           <p className="fine">
-            1-click directly from Phantom/Solflare USDC. At 1000x a 0.09% move
-            liquidates you—if busted, you keep 100% of mined $SALT.
+            1-click directly from Phantom/Solflare USDC. Max 1 entry per market
+            per 1-minute ORE block. At 1000x a 0.09% move liquidates you—keep
+            100% of that minute&apos;s $SALT if busted.
           </p>
         </section>
 
@@ -1301,17 +1364,39 @@ export default function Salt1000xTrade() {
           you={wallet.publicKey?.toBase58()}
           mode={mode}
           onChainInitialized={Boolean(saltState?.initialized)}
-          currentRound={saltState?.currentRound ?? 0}
+          currentRound={curRoundId}
           roundSecondsLeft={roundSecLeft}
+          fightersCount={
+            mode === "live"
+              ? saltState?.currentRoundData?.minersCount ?? 0
+              : simPos
+              ? 3
+              : 2
+          }
+          longWeight={
+            mode === "live" ? saltState?.currentRoundData?.longWeight ?? 0 : 20_000
+          }
+          shortWeight={
+            mode === "live" ? saltState?.currentRoundData?.shortWeight ?? 0 : 25_000
+          }
           miners={saltState?.miners ?? []}
-          active={mode === "live" ? Boolean(activeLivePos) : Boolean(simPos)}
-          holdSec={holdSec}
-          minHoldSec={MIN_HOLD_SECONDS}
-          ratePerMin={ratePerMin}
+          inThisRound={mode === "live" ? Boolean(anyThisRoundPos) : Boolean(simPos)}
+          enteredRoundId={anyThisRoundPos?.pendingRoundId ?? curRoundId}
+          estSharePct={
+            mode === "live"
+              ? anyThisRoundPos?.roundSharePct ?? preview.sharePct
+              : preview.sharePct
+          }
+          estBlockSalt={
+            mode === "live"
+              ? anyThisRoundPos?.roundPendingSalt ?? 0
+              : simPos
+              ? simPendingSalt
+              : 0
+          }
           levBoost={preview.leverageMultiplier}
           oiBoost={preview.oiMultiplier}
-          pendingSalt={mode === "live" ? liveDisplayPending : simPendingSalt}
-          unclaimedSalt={mode === "live" ? liveDisplayClaimable : simUnclaimedSalt}
+          claimableSalt={mode === "live" ? userTotalClaimableNow : simUnclaimedSalt}
           claimedSalt={mode === "live" ? userTotalClaimed : simClaimedSalt}
           motherlodeSalt={
             mode === "live"
@@ -1336,10 +1421,12 @@ export default function Salt1000xTrade() {
           totalMintedSalt={saltState?.config?.totalMintedSalt ?? 0}
           maxSupplySalt={saltState?.config?.maxSupplySalt ?? 3_000_000}
           totalBurnedSalt={saltState?.config?.totalBurnedSalt ?? 0}
-          emissionPerMinSalt={saltState?.config?.emissionPerMinSalt ?? 1.0}
+          blockRewardSalt={
+            saltState?.currentRoundData?.blockRewardSalt ?? BLOCK_REWARD_SALT
+          }
           canClaim={
             mode === "live"
-              ? Boolean(wallet.publicKey && liveDisplayClaimable > 0)
+              ? Boolean(wallet.publicKey && userTotalClaimableNow > 0)
               : simUnclaimedSalt > 0
           }
           syncing={claiming}

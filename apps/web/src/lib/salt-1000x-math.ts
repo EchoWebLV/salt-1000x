@@ -1,18 +1,14 @@
-export const DEFAULT_GLOBAL_EMISSION_SALT_PER_HR = 60.003;
+export const BLOCK_REWARD_SALT = 1.0;
 export const MAX_SAFE_OI_BOOST_BPS = 15_000;
 export const OPEN_FEE_MARGIN_BPS = 200; // 2% of margin
 export const PROFIT_FEE_BPS = 1_000; // 10% of winning PnL
 export const MAX_PROFIT_MULT = 10; // 10x net margin profit cap
 
-/** Synced 1-to-1 with `programs/salt-1000x/src/math.rs::leverage_multiplier_bps` */
+/** Synced 1-to-1 with `programs/salt-1000x/src/math.rs::leverage_multiplier_bps` (`500x–1000x`). */
 export function leverageMultiplier(leverage: number): number {
-  if (!Number.isFinite(leverage) || leverage <= 10) return 1.0;
-  if (leverage <= 50) return 1.0 + ((leverage - 10) * 0.5) / 40;
-  if (leverage <= 100) return 1.5 + ((leverage - 50) * 0.5) / 50;
-  if (leverage <= 250) return 2.0 + ((leverage - 100) * 1.0) / 150;
-  if (leverage <= 500) return 3.0 + ((leverage - 250) * 1.0) / 250;
-  if (leverage <= 1000) return 4.0 + ((leverage - 500) * 1.0) / 500;
-  return 5.0;
+  if (!Number.isFinite(leverage)) return 1.0;
+  const clamped = Math.min(1000, Math.max(500, leverage));
+  return 1.0 + (clamped - 500) / 500;
 }
 
 /** Synced 1-to-1 with `programs/salt-1000x/src/math.rs::minority_oi_multiplier_bps` */
@@ -33,7 +29,7 @@ export function minorityOiMultiplier(
   return Math.max(0.5, 1.0 - (0.5 * (sideOi - oppOi)) / total);
 }
 
-/** Liquidation price at 90% loss of net margin (`0.09%` move at 1000x). */
+/** Liquidation price at 90% loss of net margin (`0.09%` move at 1000x, `0.18%` at 500x). */
 export function computeLiqPrice(
   entryPrice: number,
   isLong: boolean,
@@ -57,20 +53,20 @@ export function computeUnrealizedPnl(
   return Math.max(-netMarginUsd, Math.min(netMarginUsd * MAX_PROFIT_MULT, raw));
 }
 
-export function estimateSaltPerHour(params: {
+export function estimateBlockShare(params: {
   marginUsd: number;
   leverage: number;
   isLong: boolean;
   totalLongOiUsd: number;
   totalShortOiUsd: number;
-  totalActiveWeight: number;
-  globalEmissionSaltPerHour?: number;
+  roundTotalWeight: number;
+  blockRewardSalt?: number;
 }): {
   weight: number;
   leverageMultiplier: number;
   oiMultiplier: number;
   sharePct: number;
-  saltPerHour: number;
+  estBlockSalt: number;
 } {
   const netMargin = params.marginUsd * (1 - OPEN_FEE_MARGIN_BPS / 10_000);
   const notional = netMargin * params.leverage;
@@ -82,16 +78,15 @@ export function estimateSaltPerHour(params: {
   );
   const weight = notional * levMult * oiMult;
   const denom =
-    params.totalActiveWeight > 0 ? params.totalActiveWeight + weight : weight;
+    params.roundTotalWeight > 0 ? params.roundTotalWeight + weight : weight;
   const share = denom > 0 ? weight / denom : 0;
-  const globalRate =
-    params.globalEmissionSaltPerHour ?? DEFAULT_GLOBAL_EMISSION_SALT_PER_HR;
+  const blockPrize = params.blockRewardSalt ?? BLOCK_REWARD_SALT;
 
   return {
     weight,
     leverageMultiplier: levMult,
     oiMultiplier: oiMult,
     sharePct: share * 100,
-    saltPerHour: globalRate * share,
+    estBlockSalt: blockPrize * share,
   };
 }

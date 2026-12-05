@@ -112,7 +112,7 @@ section { background: var(--surface); border: 1px solid var(--line); border-radi
 
 .field { display: grid; gap: var(--s2); }
 .label { font-weight: 600; font-size: 13px; }
-.seg { grid-template-columns: repeat(6, 1fr); }
+.seg { grid-template-columns: repeat(5, 1fr); }
 .seg.two { grid-template-columns: repeat(2, auto); }
 .seg.two button { padding: var(--s1) var(--s3); }
 .seg button, .margin button { padding: var(--s2) 0; font-size: 13px; font-weight: 600; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }

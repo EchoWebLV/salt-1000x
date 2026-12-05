@@ -62,7 +62,7 @@ export const PYTH_MARKETS = [
     displayName: "Ethereum",
     feedId: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
     sponsoredPda: new PublicKey("6YhCw6hZwkQQ22MtYeXn7zLwGRKqM1AUCTLkSiMpuuA9"),
-    maxLeverage: 500,
+    maxLeverage: 1000,
     fallbackPrice: 1550,
   },
 ] as const;
@@ -73,13 +73,14 @@ const LP_VAULT_SEED = enc.encode("lp_vault");
 const FEE_VAULT_SEED = enc.encode("fee_vault");
 const MARKET_SEED = enc.encode("market");
 const POSITION_SEED = enc.encode("position");
+const ROUND_SEED = enc.encode("round");
 
 // sha256("global:<ix>")[0..8]
 const OPEN_POSITION_DISC = new Uint8Array([135, 128, 47, 77, 15, 152, 240, 49]);
 const CLOSE_POSITION_DISC = new Uint8Array([123, 134, 81, 0, 49, 68, 98, 98]);
 const CLAIM_SALT_DISC = new Uint8Array([191, 54, 68, 197, 172, 6, 128, 142]);
-const ROLL_MOTHERLODE_DISC = new Uint8Array([235, 18, 58, 147, 235, 169, 67, 242]);
 const DEPOSIT_LP_DISC = new Uint8Array([83, 107, 16, 26, 26, 20, 130, 56]);
+const SETTLE_MINER_ROUND_DISC = new Uint8Array([158, 69, 57, 8, 88, 114, 229, 182]);
 
 export interface SerializedIx {
   programId: string;
@@ -165,6 +166,14 @@ export function derive1000xPdas(owner: PublicKey, marketId: number) {
   return { configPda, lpVaultPda, feeVaultPda, marketPda, positionPda };
 }
 
+export function deriveRoundPda(roundId: bigint | number): PublicKey {
+  const [roundPda] = PublicKey.findProgramAddressSync(
+    [ROUND_SEED, u64Le(roundId)],
+    SALT_1000X_PROGRAM_ID
+  );
+  return roundPda;
+}
+
 export function withPriorityFee(
   tx: Transaction,
   units = 350_000,
@@ -202,6 +211,7 @@ export function buildOpenPositionIx(params: {
   owner: PublicKey;
   usdcMint: PublicKey;
   marketId: number;
+  roundId: bigint | number;
   isLong: boolean;
   marginUsdcRaw: bigint;
   leverage: number;
@@ -209,6 +219,7 @@ export function buildOpenPositionIx(params: {
 }): TransactionInstruction {
   const { configPda, lpVaultPda, feeVaultPda, marketPda, positionPda } =
     derive1000xPdas(params.owner, params.marketId);
+  const roundPda = deriveRoundPda(params.roundId);
   const ownerUsdcAta = deriveAta(params.owner, params.usdcMint);
 
   return new TransactionInstruction({
@@ -219,6 +230,7 @@ export function buildOpenPositionIx(params: {
       { pubkey: params.usdcMint, isSigner: false, isWritable: false },
       { pubkey: marketPda, isSigner: false, isWritable: true },
       { pubkey: positionPda, isSigner: false, isWritable: true },
+      { pubkey: roundPda, isSigner: false, isWritable: true },
       { pubkey: ownerUsdcAta, isSigner: false, isWritable: true },
       { pubkey: lpVaultPda, isSigner: false, isWritable: true },
       { pubkey: feeVaultPda, isSigner: false, isWritable: true },
@@ -230,6 +242,7 @@ export function buildOpenPositionIx(params: {
     data: concatBytes(
       OPEN_POSITION_DISC,
       new Uint8Array([params.marketId & 0xff]),
+      u64Le(params.roundId),
       new Uint8Array([params.isLong ? 1 : 0]),
       u64Le(params.marginUsdcRaw),
       u16Le(params.leverage)
@@ -303,15 +316,29 @@ export function buildClaimSaltIx(params: {
   });
 }
 
-export function buildRollMotherlodeIx(): TransactionInstruction {
-  const { configPda } = derive1000xPdas(PublicKey.default, 0);
+export function buildSettleMinerRoundIx(params: {
+  owner: PublicKey;
+  marketId: number;
+  roundId: bigint | number;
+}): TransactionInstruction {
+  const { configPda, positionPda } = derive1000xPdas(
+    params.owner,
+    params.marketId
+  );
+  const roundPda = deriveRoundPda(params.roundId);
   return new TransactionInstruction({
     programId: SALT_1000X_PROGRAM_ID,
     keys: [
       { pubkey: configPda, isSigner: false, isWritable: true },
+      { pubkey: roundPda, isSigner: false, isWritable: true },
+      { pubkey: positionPda, isSigner: false, isWritable: true },
       { pubkey: SYSVAR_SLOT_HASHES_PUBKEY, isSigner: false, isWritable: false },
     ],
-    data: ROLL_MOTHERLODE_DISC as unknown as Buffer,
+    data: concatBytes(
+      SETTLE_MINER_ROUND_DISC,
+      new Uint8Array([params.marketId & 0xff]),
+      u64Le(params.roundId)
+    ),
   });
 }
 

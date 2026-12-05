@@ -48,4 +48,14 @@ pub enum SaltError {
     InvalidOpsTreasury,
     #[msg("Mint does not match config.usdc_mint.")]
     InvalidUsdcMint,
+    #[msg("Provided round_id does not match current Solana slot round.")]
+    InvalidRound,
+    #[msg("Round has not ended yet.")]
+    RoundNotEnded,
+    #[msg("Round is already settled.")]
+    RoundAlreadySettled,
+    #[msg("Wallet already entered this market in the current 1-minute round.")]
+    AlreadyEnteredRound,
+    #[msg("Settle your prior round reward before opening a new round position.")]
+    UnsettledRoundPending,
 }

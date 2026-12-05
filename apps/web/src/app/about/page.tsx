@@ -5,7 +5,7 @@ import { CHARACTERS } from "@/lib/characters";
 export const metadata = {
   title: "About · SALT 1000x",
   description:
-    "Proof of Skin in the Game: 3,000,000 $SALT hard cap, 1-minute ORE v3 rounds, Motherlode jackpots, and 1000x isolated perps.",
+    "Proof of Skin in the Game: 3,000,000 $SALT hard cap, discrete 1-minute ORE blocks, Motherlode jackpots, and 500x–1000x isolated perps.",
 };
 
 const LORE: Record<(typeof CHARACTERS)[number]["name"], string> = {
@@ -29,8 +29,8 @@ export default function AboutPage() {
         <div>
           <h1>Proof of Skin in the Game</h1>
           <p>
-            Fair-launch $SALT mined exclusively by risking real isolated 10x–1000x
-            margin on Solana Mainnet. Zero premine. Zero insider allocation.
+            Fair-launch $SALT mined exclusively by fighting in discrete 1-minute
+            500x–1000x blocks on Solana Mainnet. Zero premine. Zero insider allocation.
           </p>
         </div>
         <Link href="/" className="btn-link">
@@ -49,17 +49,22 @@ export default function AboutPage() {
       </section>
 
       <section className="card">
-        <h2>2. 1-Minute ORE Rounds</h2>
+        <h2>2. Discrete 1-Minute ORE Blocks</h2>
         <p className="prose-body">
-          Every <strong>150 slots (~1 minute)</strong> emits{" "}
-          <strong>1.0 $SALT</strong> split pro-rata among traders holding open
-          positions, weighted by{" "}
+          Every <strong>150 slots (~1 minute)</strong> is an independent{" "}
+          <strong>1.0 $SALT block</strong>. Opening a 500x–1000x position enters
+          only that current minute&apos;s block — with zero passive carryover into
+          future minutes — weighted by{" "}
           <code>notional × leverage boost × minority OI boost</code>:
         </p>
         <div className="kv">
           <div className="kv-row">
             <span className="muted">Leverage Boost</span>
-            <span className="num">10x (1.0x) → 100x (2.0x) → 500x (4.0x) → 1000x (5.0x)</span>
+            <span className="num">500x (1.0x) → 750x (1.5x) → 1000x (2.0x)</span>
+          </div>
+          <div className="kv-row">
+            <span className="muted">Anti-Spam Cap</span>
+            <span className="num">Strict max 1 entry per wallet per market per minute</span>
           </div>
           <div className="kv-row">
             <span className="muted">Minority OI Boost</span>
@@ -71,16 +76,17 @@ export default function AboutPage() {
       <section className="card">
         <h2>3. Motherlode &amp; 10% Refining</h2>
         <p className="prose-body">
-          In addition to base emissions, <strong>+0.2 $SALT</strong> accrues into
-          the Motherlode every 1-minute round. Every round rolls{" "}
-          <strong>1-in-250</strong> via Solana <code>SlotHashes</code> — hitting
-          blasts 100% of the Motherlode pool pro-rata to active miners.
+          Whenever at least one fighter enters a 1-minute block,{" "}
+          <strong>+0.2 $SALT</strong> accrues into the Motherlode and rolls{" "}
+          <strong>1-in-250</strong> via Solana <code>SlotHashes</code> at round
+          close — hitting blasts 100% of the Motherlode pool pro-rata to that
+          block&apos;s fighters.
         </p>
         <p className="prose-body">
-          Claiming mined $SALT incurs an ORE v3 <strong>10% refining tax</strong>{" "}
+          Claiming settled $SALT incurs an ORE v3 <strong>10% refining tax</strong>{" "}
           recycled straight back into the Motherlode pool. Closing manually before{" "}
-          <strong>60 seconds (150 slots)</strong> forfeits 50% of that round&apos;s
-          pending $SALT to the Motherlode.
+          the entered 1-minute round finishes forfeits 50% of that block&apos;s
+          share to the Motherlode.
         </p>
       </section>
 

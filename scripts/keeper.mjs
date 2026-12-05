@@ -32,7 +32,9 @@ const PYTH_FEEDS = new Map([
 ]);
 
 const POSITION_SIZE = 222;
-const POLL_MS = 4_000;
+const ROUND_SIZE = 110;
+const POLL_MS = 5_000;
+const DISCOVERY_INTERVAL_MS = 20_000;
 
 function disc(name) {
   return crypto
@@ -42,7 +44,18 @@ function disc(name) {
     .subarray(0, 8);
 }
 
-const ROLL_DISC = disc("roll_motherlode");
+function u64Le(val) {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(val), 0);
+  return b;
+}
+
+function readU128(buf, off) {
+  return (buf.readBigUInt64LE(off + 8) << 64n) | buf.readBigUInt64LE(off);
+}
+
+const SETTLE_ROUND_DISC = disc("settle_round");
+const SETTLE_MINER_ROUND_DISC = disc("settle_miner_round");
 const LIQUIDATE_DISC = disc("liquidate");
 
 function loadKeypair() {
@@ -78,29 +91,69 @@ function deriveAta(owner, mint) {
   )[0];
 }
 
+function deriveRoundPda(roundId) {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("round"), u64Le(roundId)],
+    PROGRAM_ID
+  )[0];
+}
+
 const rpcUrl = process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
-const connection = new Connection(rpcUrl, "confirmed");
+const connection = new Connection(rpcUrl, {
+  commitment: "confirmed",
+  disableRetryOnRateLimit: true,
+});
 const keeper = loadKeypair();
 const liquidatorUsdcAta = deriveAta(keeper.publicKey, USDC_MINT);
 
 let ticking = false;
-let lastRollTxMs = 0;
+let lastDiscoveryMs = 0;
+const trackedPositions = new Set();
+const settleRoundCooldown = new Map();
+const settleMinerCooldown = new Map();
 const liqCooldown = new Map();
+
+async function discoverPositions() {
+  try {
+    const accounts = await connection.getProgramAccounts(PROGRAM_ID, {
+      filters: [{ dataSize: POSITION_SIZE }],
+      dataSlice: { offset: 0, length: 0 },
+    });
+    for (const acc of accounts) {
+      trackedPositions.add(acc.pubkey.toBase58());
+    }
+  } catch (err) {
+    console.warn(
+      `[keeper] discovery skipped:`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
 
 async function tick() {
   if (ticking) return;
   ticking = true;
   try {
-    const pythKeys = [PYTH_FEEDS.get(0), PYTH_FEEDS.get(1), PYTH_FEEDS.get(2)];
-    const [currentSlot, accInfos, posAccounts] = await Promise.all([
-      connection.getSlot("confirmed"),
-      connection.getMultipleAccountsInfo([CONFIG_PDA, ...pythKeys]),
-      connection.getProgramAccounts(PROGRAM_ID, {
-        filters: [{ dataSize: POSITION_SIZE }],
-      }),
-    ]);
+    const now = Date.now();
+    if (now - lastDiscoveryMs >= DISCOVERY_INTERVAL_MS || trackedPositions.size === 0) {
+      lastDiscoveryMs = now;
+      await discoverPositions();
+    }
 
-    const cfgInfo = accInfos[0];
+    const currentSlot = await connection.getSlot("confirmed");
+    const estRound = BigInt(Math.floor(currentSlot / 150));
+    const roundPdas = [];
+    for (let i = 0n; i <= 5n; i++) {
+      if (estRound >= i) roundPdas.push(deriveRoundPda(estRound - i));
+    }
+
+    const pythKeys = [PYTH_FEEDS.get(0), PYTH_FEEDS.get(1), PYTH_FEEDS.get(2)];
+    const posKeys = [...trackedPositions].map((k) => new PublicKey(k));
+
+    const batchKeys = [CONFIG_PDA, ...pythKeys, ...roundPdas, ...posKeys];
+    const infos = await connection.getMultipleAccountsInfo(batchKeys);
+
+    const cfgInfo = infos[0];
     if (!cfgInfo || cfgInfo.data.length < 622) return;
     const c = cfgInfo.data;
     const paused = c[620] === 1;
@@ -108,23 +161,35 @@ async function tick() {
 
     const roundSlots = Number(c.readBigUInt64LE(280)) || 150;
     const maxPriceAgeSecs = Number(c.readBigUInt64LE(376)) || 180;
-    const lastRolledRound = Number(c.readBigUInt64LE(440));
     const lpVault = new PublicKey(c.subarray(136, 168));
     const feeVault = new PublicKey(c.subarray(168, 200));
 
-    const currentRound = Math.floor(currentSlot / roundSlots);
+    const roundStartIdx = 1 + pythKeys.length;
+    const posStartIdx = roundStartIdx + roundPdas.length;
 
-    // 1. ORE 1-minute round crank
-    if (currentRound > lastRolledRound && Date.now() - lastRollTxMs > 20_000) {
-      lastRollTxMs = Date.now();
+    // 1. Settle ended discrete 1-minute ORE block rounds
+    for (let i = 0; i < roundPdas.length; i++) {
+      const info = infos[roundStartIdx + i];
+      if (!info || info.data.length < ROUND_SIZE) continue;
+      const r = info.data;
+      const roundId = r.readBigUInt64LE(8);
+      const endSlot = r.readBigUInt64LE(24);
+      const settled = r[108] === 1;
+      if (settled || BigInt(currentSlot) < endSlot) continue;
+
+      const key = roundId.toString();
+      if (Date.now() - (settleRoundCooldown.get(key) ?? 0) <= 20_000) continue;
+      settleRoundCooldown.set(key, Date.now());
+
       try {
         const ix = new TransactionInstruction({
           programId: PROGRAM_ID,
           keys: [
             { pubkey: CONFIG_PDA, isSigner: false, isWritable: true },
+            { pubkey: roundPdas[i], isSigner: false, isWritable: true },
             { pubkey: SLOT_HASHES_SYSVAR, isSigner: false, isWritable: false },
           ],
-          data: ROLL_DISC,
+          data: Buffer.concat([SETTLE_ROUND_DISC, u64Le(roundId)]),
         });
         const tx = new Transaction().add(
           ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 100_000 }),
@@ -132,29 +197,83 @@ async function tick() {
         );
         const sig = await sendAndConfirmTransaction(connection, tx, [keeper], {
           commitment: "confirmed",
-          skipPreflight: false,
         });
-        console.log(`[keeper] Rolled ORE round #${currentRound} -> tx ${sig}`);
+        console.log(`[keeper] Settled 1m block #${key} -> tx ${sig}`);
       } catch (err) {
         console.error(
-          `[keeper] roll_motherlode error:`,
+          `[keeper] settle_round #${key} error:`,
           err instanceof Error ? err.message : String(err)
         );
       }
     }
 
-    // 2. Permissionless Auto-Liquidator
+    // 2. Credit fighters' pro-rata slices once their entered round has ended
+    for (let i = 0; i < posKeys.length; i++) {
+      const info = infos[posStartIdx + i];
+      if (!info || info.data.length < POSITION_SIZE) continue;
+      const d = info.data;
+      const marketId = d[40];
+      const pendingRoundWeight = readU128(d, 125);
+      const pendingRoundId = d.readBigUInt64LE(141);
+      if (pendingRoundId === 0n || pendingRoundWeight === 0n) continue;
+
+      const roundEndSlot = (pendingRoundId + 1n) * BigInt(roundSlots);
+      if (BigInt(currentSlot) < roundEndSlot) continue;
+
+      const ownerStr = new PublicKey(d.subarray(8, 40)).toBase58();
+      const mKey = `${ownerStr}:${marketId}:${pendingRoundId.toString()}`;
+      if (Date.now() - (settleMinerCooldown.get(mKey) ?? 0) <= 20_000) continue;
+      settleMinerCooldown.set(mKey, Date.now());
+
+      try {
+        const roundPda = deriveRoundPda(pendingRoundId);
+        const ix = new TransactionInstruction({
+          programId: PROGRAM_ID,
+          keys: [
+            { pubkey: CONFIG_PDA, isSigner: false, isWritable: true },
+            { pubkey: roundPda, isSigner: false, isWritable: true },
+            { pubkey: posKeys[i], isSigner: false, isWritable: true },
+            { pubkey: SLOT_HASHES_SYSVAR, isSigner: false, isWritable: false },
+          ],
+          data: Buffer.concat([
+            SETTLE_MINER_ROUND_DISC,
+            Buffer.from([marketId]),
+            u64Le(pendingRoundId),
+          ]),
+        });
+        const tx = new Transaction().add(
+          ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 100_000 }),
+          ix
+        );
+        const sig = await sendAndConfirmTransaction(connection, tx, [keeper], {
+          commitment: "confirmed",
+        });
+        console.log(
+          `[keeper] Credited ${ownerStr.slice(0, 4)}..${ownerStr.slice(
+            -4
+          )} mkt=${marketId} block #${pendingRoundId.toString()} -> tx ${sig}`
+        );
+      } catch (err) {
+        console.error(
+          `[keeper] settle_miner_round (${mKey}) error:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+
+    // 3. Permissionless Pyth Auto-Liquidator
     const nowSec = Math.floor(Date.now() / 1000);
     const pythByMarket = new Map([
-      [0, { pubkey: pythKeys[0], parsed: readPythNormalizedE8(accInfos[1]) }],
-      [1, { pubkey: pythKeys[1], parsed: readPythNormalizedE8(accInfos[2]) }],
-      [2, { pubkey: pythKeys[2], parsed: readPythNormalizedE8(accInfos[3]) }],
+      [0, { pubkey: pythKeys[0], parsed: readPythNormalizedE8(infos[1]) }],
+      [1, { pubkey: pythKeys[1], parsed: readPythNormalizedE8(infos[2]) }],
+      [2, { pubkey: pythKeys[2], parsed: readPythNormalizedE8(infos[3]) }],
     ]);
 
-    for (const acc of posAccounts) {
-      const d = acc.account.data;
-      if (d.length < POSITION_SIZE) continue;
-      if (d[41] !== 1) continue; // not open
+    for (let i = 0; i < posKeys.length; i++) {
+      const info = infos[posStartIdx + i];
+      if (!info || info.data.length < POSITION_SIZE) continue;
+      const d = info.data;
+      if (d[41] !== 1) continue;
 
       const owner = new PublicKey(d.subarray(8, 40));
       const marketId = d[40];
@@ -179,10 +298,6 @@ async function tick() {
         [Buffer.from("market"), Buffer.from([marketId])],
         PROGRAM_ID
       );
-      const [positionPda] = PublicKey.findProgramAddressSync(
-        [Buffer.from("position"), owner.toBuffer(), Buffer.from([marketId])],
-        PROGRAM_ID
-      );
 
       try {
         const ix = new TransactionInstruction({
@@ -192,7 +307,7 @@ async function tick() {
             { pubkey: CONFIG_PDA, isSigner: false, isWritable: true },
             { pubkey: USDC_MINT, isSigner: false, isWritable: false },
             { pubkey: marketPda, isSigner: false, isWritable: true },
-            { pubkey: positionPda, isSigner: false, isWritable: true },
+            { pubkey: posKeys[i], isSigner: false, isWritable: true },
             { pubkey: liquidatorUsdcAta, isSigner: false, isWritable: true },
             { pubkey: lpVault, isSigner: false, isWritable: true },
             { pubkey: feeVault, isSigner: false, isWritable: true },
@@ -214,7 +329,6 @@ async function tick() {
         );
         const sig = await sendAndConfirmTransaction(connection, tx, [keeper], {
           commitment: "confirmed",
-          skipPreflight: false,
         });
         const cmp = isLong ? "<=" : ">=";
         console.log(
@@ -242,7 +356,7 @@ async function tick() {
 }
 
 console.log(
-  `[keeper] SALT 1000x keeper started (${keeper.publicKey.toBase58()}) polling every ${POLL_MS}ms`
+  `[keeper] SALT 1000x discrete-round keeper started (${keeper.publicKey.toBase58()}) polling every ${POLL_MS}ms`
 );
 void tick();
 setInterval(() => void tick(), POLL_MS);

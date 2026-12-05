@@ -3,59 +3,6 @@ use anchor_lang::prelude::*;
 /// Protocol singleton (`seeds = [b"config"]`).
 ///
 /// Account size = `8 + GlobalConfig::INIT_SPACE = 622` bytes.
-/// Byte offsets for client decoders:
-/// - `8..40`    `admin`
-/// - `40..72`   `pending_admin`
-/// - `72..104`  `ops_treasury`
-/// - `104..136` `usdc_mint`
-/// - `136..168` `lp_vault`
-/// - `168..200` `fee_vault`
-/// - `200..232` `salt_mint`
-/// - `232..264` `motherlode_vault`
-/// - `264..440` 22 x `u64` config/accounting scalars:
-///   - `264` `max_supply`
-///   - `272` `emission_per_slot`
-///   - `280` `round_slots`
-///   - `288` `jackpot_odds_denom`
-///   - `296` `min_hold_slots`
-///   - `304` `early_close_forfeit_bps`
-///   - `312` `max_oi_boost_bps`
-///   - `320` `open_fee_margin_bps`
-///   - `328` `profit_fee_bps`
-///   - `336` `liq_fee_bps`
-///   - `344` `liq_bounty_bps`
-///   - `352` `min_margin_usdc`
-///   - `360` `max_margin_usdc`
-///   - `368` `max_profit_mult_bps`
-///   - `376` `max_price_age_secs`
-///   - `384` `default_burn_bps`
-///   - `392` `default_ops_bps`
-///   - `400` `motherlode_per_round`
-///   - `408` `refining_fee_bps`
-///   - `416` `lp_liquidity_usdc`
-///   - `424` `locked_payout_usdc`
-///   - `432` `last_emission_slot`
-/// - `440..448` `last_rolled_round` (`u64`)
-/// - `448..456` `last_jackpot_slot` (`u64`)
-/// - `456..464` `last_jackpot_amount` (`u64`)
-/// - `464..472` `motherlode_hits` (`u64`)
-/// - `472..480` `total_allocated_salt` (`u64`)
-/// - `480..488` `total_minted_salt` (`u64`)
-/// - `488..496` `total_burned_salt` (`u64`)
-/// - `496..504` `total_ops_salt` (`u64`)
-/// - `504..512` `motherlode_unminted_salt` (`u64`)
-/// - `512..520` `motherlode_vault_salt` (`u64`)
-/// - `520..536` `total_active_weight` (`u128`)
-/// - `536..552` `acc_emission_per_weight` (`u128`)
-/// - `552..568` `acc_ml_unminted_per_weight` (`u128`)
-/// - `568..584` `acc_ml_vault_per_weight` (`u128`)
-/// - `584..600` `total_volume_usdc` (`u128`)
-/// - `600..608` `total_trades` (`u64`)
-/// - `608..616` `total_liquidations` (`u64`)
-/// - `616..618` `min_leverage` (`u16`)
-/// - `618..620` `max_leverage` (`u16`)
-/// - `620`      `paused` (`bool`)
-/// - `621`      `bump` (`u8`)
 #[account]
 #[derive(InitSpace)]
 pub struct GlobalConfig {
@@ -134,35 +81,69 @@ pub struct Market {
     pub bump: u8,
 }
 
-/// Persistent per-(owner, market_id) isolated bet + miner (`seeds = [b"position", owner, &[market_id]]`).
-/// Size = `222` bytes (`8 + 214`).
+/// Discrete 1-minute ORE-style mining block (`seeds = [b"round", &round_id.to_le_bytes()]`, size = `110` bytes).
+///
+/// Offsets:
+/// - `8..16`    `round_id` (`u64`)
+/// - `16..24`   `start_slot` (`u64`)
+/// - `24..32`   `end_slot` (`u64`)
+/// - `32..48`   `total_weight` (`u128`)
+/// - `48..64`   `long_weight` (`u128`)
+/// - `64..80`   `short_weight` (`u128`)
+/// - `80..84`   `miners_count` (`u32`)
+/// - `84..92`   `salt_reward` (`u64`)
+/// - `92..100`  `ml_unminted_payout` (`u64`)
+/// - `100..108` `ml_vault_payout` (`u64`)
+/// - `108`      `settled` (`bool`)
+/// - `109`      `bump` (`u8`)
+#[account]
+#[derive(InitSpace)]
+pub struct Round {
+    pub round_id: u64,
+    pub start_slot: u64,
+    pub end_slot: u64,
+    pub total_weight: u128,
+    pub long_weight: u128,
+    pub short_weight: u128,
+    pub miners_count: u32,
+    pub salt_reward: u64,
+    pub ml_unminted_payout: u64,
+    pub ml_vault_payout: u64,
+    pub settled: bool,
+    pub bump: u8,
+}
+
+/// Persistent per-(owner, market_id) isolated bet + 1-round miner (`seeds = [b"position", owner, &[market_id]]`).
+/// Size = `222` bytes (`8 + 214`). Offsets `125..173` store discrete round participation & anti-spam guards.
 #[account]
 #[derive(InitSpace)]
 pub struct Position {
-    pub owner: Pubkey,
-    pub market_id: u8,
-    pub is_open: bool,
-    pub is_long: bool,
-    pub leverage: u16,
-    pub margin_usdc: u64,
-    pub net_margin_usdc: u64,
-    pub notional_usdc: u64,
-    pub max_payout_usdc: u64,
-    pub entry_price_e8: u64,
-    pub liq_price_e8: u64,
-    pub mining_weight: u128,
-    pub opened_slot: u64,
-    pub opened_ts: i64,
-    pub emission_debt: u128,
-    pub ml_unminted_debt: u128,
-    pub ml_vault_debt: u128,
-    pub round_pending_mint_salt: u64,
-    pub round_pending_vault_salt: u64,
-    pub unclaimed_mint_salt: u64,
-    pub unclaimed_vault_salt: u64,
-    pub total_claimed_salt: u64,
-    pub total_forfeited_salt: u64,
-    pub bump: u8,
+    pub owner: Pubkey,                    // 8..40
+    pub market_id: u8,                    // 40
+    pub is_open: bool,                    // 41
+    pub is_long: bool,                    // 42
+    pub leverage: u16,                    // 43..45
+    pub margin_usdc: u64,                 // 45..53
+    pub net_margin_usdc: u64,             // 53..61
+    pub notional_usdc: u64,               // 61..69
+    pub max_payout_usdc: u64,             // 69..77
+    pub entry_price_e8: u64,              // 77..85
+    pub liq_price_e8: u64,                // 85..93
+    pub mining_weight: u128,              // 93..109
+    pub opened_slot: u64,                 // 109..117
+    pub opened_ts: i64,                   // 117..125
+    pub pending_round_weight: u128,       // 125..141
+    pub pending_round_id: u64,            // 141..149
+    pub pending_round_forfeit_bps: u64,   // 149..157
+    pub last_settled_round_id: u64,       // 157..165
+    pub reserved_round_u64: u64,          // 165..173
+    pub round_pending_mint_salt: u64,     // 173..181
+    pub round_pending_vault_salt: u64,    // 181..189
+    pub unclaimed_mint_salt: u64,         // 189..197
+    pub unclaimed_vault_salt: u64,        // 197..205
+    pub total_claimed_salt: u64,          // 205..213
+    pub total_forfeited_salt: u64,        // 213..221
+    pub bump: u8,                         // 221
 }
 
 #[cfg(test)]
@@ -174,5 +155,6 @@ mod tests {
         assert_eq!(8 + GlobalConfig::INIT_SPACE, 622);
         assert_eq!(8 + Market::INIT_SPACE, 73);
         assert_eq!(8 + Position::INIT_SPACE, 222);
+        assert_eq!(8 + Round::INIT_SPACE, 110);
     }
 }

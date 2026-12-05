@@ -2,30 +2,13 @@ pub const ACC_PRECISION: u128 = 1_000_000_000_000;
 pub const BPS_DENOM: u128 = 10_000;
 pub const MAX_SAFE_OI_BOOST_BPS: u64 = 15_000;
 
-/// Piecewise-linear leverage mining multiplier (`10_000 = 1.0x`):
-/// - `<= 10x` -> `1.00x`
-/// - `50x`    -> `1.50x`
-/// - `100x`   -> `2.00x`
-/// - `250x`   -> `3.00x`
-/// - `500x`   -> `4.00x`
-/// - `1000x`  -> `5.00x`
+/// Linear leverage mining multiplier (`10_000 = 1.0x`) for 500x–1000x:
+/// - `500x`  -> `1.00x` (`10_000`)
+/// - `750x`  -> `1.50x` (`15_000`)
+/// - `1000x` -> `2.00x` (`20_000`)
 pub fn leverage_multiplier_bps(leverage: u16) -> u64 {
-    let lev = leverage as u64;
-    if lev <= 10 {
-        10_000
-    } else if lev <= 50 {
-        10_000 + (lev - 10) * 5_000 / 40
-    } else if lev <= 100 {
-        15_000 + (lev - 50) * 5_000 / 50
-    } else if lev <= 250 {
-        20_000 + (lev - 100) * 10_000 / 150
-    } else if lev <= 500 {
-        30_000 + (lev - 250) * 10_000 / 250
-    } else if lev <= 1_000 {
-        40_000 + (lev - 500) * 10_000 / 500
-    } else {
-        50_000
-    }
+    let lev = (leverage as u64).clamp(500, 1_000);
+    10_000 + (lev - 500) * 10_000 / 500
 }
 
 /// Minority OI boost capped safely to prevent wash-trading split farming:
@@ -183,13 +166,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leverage_curve_scales_1x_to_5x() {
-        assert_eq!(leverage_multiplier_bps(10), 10_000);
-        assert_eq!(leverage_multiplier_bps(50), 15_000);
-        assert_eq!(leverage_multiplier_bps(100), 20_000);
-        assert_eq!(leverage_multiplier_bps(250), 30_000);
-        assert_eq!(leverage_multiplier_bps(500), 40_000);
-        assert_eq!(leverage_multiplier_bps(1_000), 50_000);
+    fn leverage_curve_scales_1x_to_2x_over_500_to_1000x() {
+        assert_eq!(leverage_multiplier_bps(500), 10_000);
+        assert_eq!(leverage_multiplier_bps(600), 12_000);
+        assert_eq!(leverage_multiplier_bps(750), 15_000);
+        assert_eq!(leverage_multiplier_bps(900), 18_000);
+        assert_eq!(leverage_multiplier_bps(1_000), 20_000);
     }
 
     #[test]

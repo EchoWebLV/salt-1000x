@@ -15,12 +15,11 @@ pub mod state;
 
 use error::SaltError;
 use math::{
-    compute_accumulator_delta, compute_liquidation_price_e8, compute_pnl_usdc,
-    earned_from_accumulator, effective_mining_weight, is_liquidatable, is_motherlode_hit,
-    minority_oi_multiplier_bps, settle_close_salt, BPS_DENOM, MAX_SAFE_OI_BOOST_BPS,
+    compute_liquidation_price_e8, compute_pnl_usdc, effective_mining_weight, is_liquidatable,
+    is_motherlode_hit, minority_oi_multiplier_bps, BPS_DENOM, MAX_SAFE_OI_BOOST_BPS,
 };
 use pyth::read_pyth_price_e8;
-use state::{GlobalConfig, Market, Position};
+use state::{GlobalConfig, Market, Position, Round};
 
 declare_id!("8AsvxCZQC7eeMKyNutA41HCqwNuRpGF2UzvuB6n2uPPd");
 
@@ -29,6 +28,10 @@ pub const LP_VAULT_SEED: &[u8] = b"lp_vault";
 pub const FEE_VAULT_SEED: &[u8] = b"fee_vault";
 pub const MARKET_SEED: &[u8] = b"market";
 pub const POSITION_SEED: &[u8] = b"position";
+pub const ROUND_SEED: &[u8] = b"round";
+
+/// Fixed `$SALT` emitted per discrete 1-minute (150-slot) ORE block (6 decimals).
+pub const BLOCK_REWARD_SALT: u64 = 1_000_000;
 
 pub const METAPLEX_METADATA_PROGRAM_ID: Pubkey =
     pubkey!("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
@@ -66,10 +69,7 @@ pub mod salt_1000x {
 
     /// Initializes GlobalConfig, USDC LP & fee vaults, `$SALT` mint (authority = config),
     /// and the Motherlode `$SALT` vault ATA.
-    pub fn initialize(
-        ctx: Context<Initialize>,
-        ops_treasury: Pubkey,
-    ) -> Result<()> {
+    pub fn initialize(ctx: Context<Initialize>, ops_treasury: Pubkey) -> Result<()> {
         require!(
             ops_treasury != Pubkey::default(),
             SaltError::InvalidConfigParam
@@ -87,11 +87,11 @@ pub mod salt_1000x {
         cfg.motherlode_vault = ctx.accounts.motherlode_vault.key();
 
         cfg.max_supply = 3_000_000_000_000; // 3,000,000 $SALT (6 decimals)
-        cfg.emission_per_slot = 6_667; // ~1.0 SALT/min at 150 slots/min
-        cfg.round_slots = 150; // ~1m per Motherlode jackpot roll
+        cfg.emission_per_slot = 6_667; // Reference rate (~1.0 SALT/150 slots)
+        cfg.round_slots = 150; // ~1m discrete ORE block
         cfg.jackpot_odds_denom = 250; // 1-in-250 chance per round
-        cfg.min_hold_slots = 150; // ~60s vest threshold
-        cfg.early_close_forfeit_bps = 5_000; // 50% early-close forfeit -> Motherlode
+        cfg.min_hold_slots = 150;
+        cfg.early_close_forfeit_bps = 5_000; // 50% forfeit if closed before round end
         cfg.max_oi_boost_bps = MAX_SAFE_OI_BOOST_BPS; // 1.5x minority OI cap
         cfg.open_fee_margin_bps = 200; // 2% of margin on open -> fee_vault
         cfg.profit_fee_bps = 1_000; // 10% of winning PnL -> fee_vault
@@ -99,13 +99,13 @@ pub mod salt_1000x {
         cfg.liq_bounty_bps = 500; // 5% of liquidated margin -> liquidator
         cfg.min_margin_usdc = 1_000_000; // $1.00 USDC
         cfg.max_margin_usdc = 50_000_000; // $50.00 USDC
-        cfg.min_leverage = 10;
+        cfg.min_leverage = 500;
         cfg.max_leverage = 1_000;
         cfg.max_profit_mult_bps = 100_000; // 10x margin profit cap
-        cfg.max_price_age_secs = 30;
+        cfg.max_price_age_secs = 180;
         cfg.default_burn_bps = 5_000; // 50% buyback burned forever
         cfg.default_ops_bps = 1_000; // 10% ops; 40% -> Motherlode vault
-        cfg.motherlode_per_round = 200_000; // +0.2 SALT added to Motherlode every 1-min round
+        cfg.motherlode_per_round = 200_000; // +0.2 SALT added to Motherlode every active 1m round
         cfg.refining_fee_bps = 1_000; // 10% ORE v3 refining fee on claim -> Motherlode
 
         cfg.lp_liquidity_usdc = 0;
@@ -213,10 +213,12 @@ pub mod salt_1000x {
         Ok(())
     }
 
-    /// Opens an isolated 10x–1000x Pyth-oracle position and begins mining `$SALT`.
+    /// Opens an isolated 500x–1000x Pyth-oracle position competing in the current 1-minute `$SALT` block.
+    /// Anti-spam: strictly at most 1 entry per wallet per market per discrete 1-minute round.
     pub fn open_position(
         ctx: Context<OpenPosition>,
         market_id: u8,
+        round_id: u64,
         is_long: bool,
         margin_usdc: u64,
         leverage: u16,
@@ -225,6 +227,7 @@ pub mod salt_1000x {
         let cfg = &mut ctx.accounts.config;
         let market = &mut ctx.accounts.market;
         let pos = &mut ctx.accounts.position;
+        let round = &mut ctx.accounts.round;
 
         require!(!cfg.paused, SaltError::ProtocolPaused);
         require!(market.enabled, SaltError::MarketDisabled);
@@ -234,12 +237,34 @@ pub mod salt_1000x {
             SaltError::InvalidMargin
         );
         require!(
-            leverage >= cfg.min_leverage && leverage <= market.max_leverage && leverage <= cfg.max_leverage,
+            leverage >= cfg.min_leverage
+                && leverage <= market.max_leverage
+                && leverage <= cfg.max_leverage,
             SaltError::InvalidLeverage
         );
 
-        let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
-        update_global_accumulators(cfg, clock.slot, Some(slot_hash));
+        let round_slots = cfg.round_slots.max(1);
+        let expected_round = clock.slot / round_slots;
+        require!(round_id == expected_round, SaltError::InvalidRound);
+
+        // Anti-spam: max 1 entry per wallet per market per round; prior round must settle first.
+        require!(
+            pos.pending_round_id != round_id && pos.last_settled_round_id != round_id,
+            SaltError::AlreadyEnteredRound
+        );
+        require!(pos.pending_round_weight == 0, SaltError::UnsettledRoundPending);
+
+        if round.end_slot == 0 {
+            round.round_id = round_id;
+            round.start_slot = round_id.saturating_mul(round_slots);
+            round.end_slot = round.start_slot.saturating_add(round_slots);
+            round.bump = ctx.bumps.round;
+        }
+        require!(round.round_id == round_id, SaltError::InvalidRound);
+        require!(
+            !round.settled && clock.slot < round.end_slot,
+            SaltError::RoundAlreadySettled
+        );
 
         let entry_price_e8 = read_pyth_price_e8(
             &ctx.accounts.pyth_price_update.to_account_info(),
@@ -268,7 +293,6 @@ pub mod salt_1000x {
             .checked_add(max_profit_usdc)
             .ok_or(SaltError::MathOverflow)?;
 
-        // Verify vault liquidity can cover worst-case winning payout.
         let free_lp = cfg
             .lp_liquidity_usdc
             .saturating_sub(cfg.locked_payout_usdc);
@@ -335,6 +359,14 @@ pub mod salt_1000x {
             .saturating_add(notional_usdc as u128);
         cfg.total_trades = cfg.total_trades.saturating_add(1);
 
+        round.total_weight = round.total_weight.saturating_add(weight);
+        if is_long {
+            round.long_weight = round.long_weight.saturating_add(weight);
+        } else {
+            round.short_weight = round.short_weight.saturating_add(weight);
+        }
+        round.miners_count = round.miners_count.saturating_add(1);
+
         if pos.owner == Pubkey::default() {
             pos.owner = ctx.accounts.owner.key();
             pos.market_id = market_id;
@@ -352,16 +384,18 @@ pub mod salt_1000x {
         pos.mining_weight = weight;
         pos.opened_slot = clock.slot;
         pos.opened_ts = clock.unix_timestamp;
-        pos.emission_debt = cfg.acc_emission_per_weight;
-        pos.ml_unminted_debt = cfg.acc_ml_unminted_per_weight;
-        pos.ml_vault_debt = cfg.acc_ml_vault_per_weight;
+        pos.pending_round_weight = weight;
+        pos.pending_round_id = round_id;
+        pos.pending_round_forfeit_bps = 0;
         pos.round_pending_mint_salt = 0;
         pos.round_pending_vault_salt = 0;
 
         Ok(())
     }
 
-    /// Closes an open isolated position at current Pyth oracle price and settles `$SALT`.
+    /// Closes an open isolated position at current Pyth oracle price.
+    /// Closing manually before the entered round ends forfeits 50% of that block's `$SALT` to Motherlode;
+    /// hitting bust keeps 100%.
     pub fn close_position(ctx: Context<ClosePosition>, market_id: u8) -> Result<()> {
         let clock = Clock::get()?;
         let cfg = &mut ctx.accounts.config;
@@ -371,9 +405,6 @@ pub mod salt_1000x {
         require!(!cfg.paused, SaltError::ProtocolPaused);
         require!(pos.is_open, SaltError::PositionNotOpen);
 
-        let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
-        update_global_accumulators(cfg, clock.slot, Some(slot_hash));
-
         let exit_price_e8 = read_pyth_price_e8(
             &ctx.accounts.pyth_price_update.to_account_info(),
             &market.pyth_feed_id,
@@ -381,17 +412,29 @@ pub mod salt_1000x {
             cfg.max_price_age_secs,
         )?;
 
-        let (vested_salt, forfeited_salt) = settle_miner_close(cfg, market, pos, clock.slot, false);
         let max_profit_usdc = pos.max_payout_usdc.saturating_sub(pos.net_margin_usdc);
-
         let is_liq = is_liquidatable(exit_price_e8, pos.liq_price_e8, pos.is_long);
+
+        release_active_trade_stats(cfg, market, pos);
+
         let (pnl_usdc, owner_payout, fee_payout) = if is_liq {
-            // Reached bust threshold -> treat as self-liquidation
             cfg.total_liquidations = cfg.total_liquidations.saturating_add(1);
+            pos.pending_round_forfeit_bps = 0;
             let liq_fee = scale_u64(pos.net_margin_usdc, cfg.liq_fee_bps, BPS_DENOM as u64)
                 .min(pos.net_margin_usdc);
             (-(pos.net_margin_usdc as i64), 0u64, liq_fee)
         } else {
+            let round_slots = cfg.round_slots.max(1);
+            let round_end = pos
+                .pending_round_id
+                .saturating_add(1)
+                .saturating_mul(round_slots);
+            if pos.pending_round_id > 0 && pos.pending_round_weight > 0 && clock.slot < round_end {
+                pos.pending_round_forfeit_bps = cfg.early_close_forfeit_bps;
+            } else {
+                pos.pending_round_forfeit_bps = 0;
+            }
+
             let pnl = compute_pnl_usdc(
                 pos.entry_price_e8,
                 exit_price_e8,
@@ -461,16 +504,16 @@ pub mod salt_1000x {
             exit_price_e8,
             pnl_usdc,
             payout_usdc: owner_payout,
-            vested_salt,
-            forfeited_salt,
+            vested_salt: 0,
+            forfeited_salt: 0,
         });
 
-        clear_open_position_fields(pos);
+        clear_open_trade_fields(pos);
         Ok(())
     }
 
     /// Permissionless liquidation when Pyth oracle crosses `pos.liq_price_e8`.
-    /// Liquidated traders keep 100% of mined `$SALT`; liquidator earns `liq_bounty_bps`.
+    /// Liquidated traders keep 100% of their 1-minute block `$SALT`; liquidator earns `liq_bounty_bps`.
     pub fn liquidate(ctx: Context<Liquidate>, market_id: u8) -> Result<()> {
         let clock = Clock::get()?;
         let cfg = &mut ctx.accounts.config;
@@ -479,9 +522,6 @@ pub mod salt_1000x {
 
         require!(!cfg.paused, SaltError::ProtocolPaused);
         require!(pos.is_open, SaltError::PositionNotOpen);
-
-        let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
-        update_global_accumulators(cfg, clock.slot, Some(slot_hash));
 
         let mark_e8 = read_pyth_price_e8(
             &ctx.accounts.pyth_price_update.to_account_info(),
@@ -494,7 +534,8 @@ pub mod salt_1000x {
             SaltError::PositionNotLiquidatable
         );
 
-        let (vested_salt, _) = settle_miner_close(cfg, market, pos, clock.slot, true);
+        release_active_trade_stats(cfg, market, pos);
+        pos.pending_round_forfeit_bps = 0; // Rekt insurance: keep 100% of block share
         cfg.total_liquidations = cfg.total_liquidations.saturating_add(1);
 
         let bounty = scale_u64(pos.net_margin_usdc, cfg.liq_bounty_bps, BPS_DENOM as u64);
@@ -549,40 +590,101 @@ pub mod salt_1000x {
             exit_price_e8: mark_e8,
             pnl_usdc: -(pos.net_margin_usdc as i64),
             payout_usdc: 0,
-            vested_salt,
+            vested_salt: 0,
             forfeited_salt: 0,
         });
 
-        clear_open_position_fields(pos);
+        clear_open_trade_fields(pos);
         Ok(())
     }
 
-    /// Mints vested emissions + transfers Motherlode vault rewards to the trader's `$SALT` ATA.
-    /// Can also be called while a position is still open once held `>= min_hold_slots`.
-    pub fn claim_salt(ctx: Context<ClaimSalt>, _market_id: u8) -> Result<()> {
+    /// Permissionlessly finalizes a finished 1-minute round block, allocating 1.0 `$SALT` + Motherlode roll.
+    pub fn settle_round(ctx: Context<SettleRound>, round_id: u64) -> Result<()> {
         let clock = Clock::get()?;
+        let cfg = &mut ctx.accounts.config;
+        let round = &mut ctx.accounts.round;
+
+        require!(!cfg.paused, SaltError::ProtocolPaused);
+        require!(round.round_id == round_id, SaltError::InvalidRound);
+
+        let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
+        finalize_round(cfg, round, clock.slot, &slot_hash)
+    }
+
+    /// Permissionlessly credits a fighter's pro-rata slice of a finished 1-minute `$SALT` block into `unclaimed_*`.
+    pub fn settle_miner_round(
+        ctx: Context<SettleMinerRound>,
+        _market_id: u8,
+        round_id: u64,
+    ) -> Result<()> {
+        let clock = Clock::get()?;
+        let cfg = &mut ctx.accounts.config;
+        let round = &mut ctx.accounts.round;
+        let pos = &mut ctx.accounts.position;
+
+        require!(!cfg.paused, SaltError::ProtocolPaused);
+        require!(round.round_id == round_id, SaltError::InvalidRound);
+        require!(
+            pos.pending_round_id == round_id && pos.pending_round_weight > 0,
+            SaltError::NothingToClaim
+        );
+
+        if !round.settled {
+            let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
+            finalize_round(cfg, round, clock.slot, &slot_hash)?;
+        }
+
+        if round.total_weight > 0 {
+            let mint_pool = round.salt_reward.saturating_add(round.ml_unminted_payout);
+            let mint_gross = u64::try_from(
+                pos.pending_round_weight.saturating_mul(mint_pool as u128) / round.total_weight,
+            )
+            .unwrap_or(u64::MAX);
+            let vault_gross = u64::try_from(
+                pos.pending_round_weight
+                    .saturating_mul(round.ml_vault_payout as u128)
+                    / round.total_weight,
+            )
+            .unwrap_or(u64::MAX);
+
+            let forfeit_m = scale_u64(
+                mint_gross,
+                pos.pending_round_forfeit_bps,
+                BPS_DENOM as u64,
+            );
+            let vest_m = mint_gross.saturating_sub(forfeit_m);
+            let forfeit_v = scale_u64(
+                vault_gross,
+                pos.pending_round_forfeit_bps,
+                BPS_DENOM as u64,
+            );
+            let vest_v = vault_gross.saturating_sub(forfeit_v);
+
+            pos.unclaimed_mint_salt = pos.unclaimed_mint_salt.saturating_add(vest_m);
+            pos.unclaimed_vault_salt = pos.unclaimed_vault_salt.saturating_add(vest_v);
+            pos.total_forfeited_salt = pos
+                .total_forfeited_salt
+                .saturating_add(forfeit_m)
+                .saturating_add(forfeit_v);
+
+            cfg.motherlode_unminted_salt =
+                cfg.motherlode_unminted_salt.saturating_add(forfeit_m);
+            cfg.motherlode_vault_salt = cfg.motherlode_vault_salt.saturating_add(forfeit_v);
+        }
+
+        pos.pending_round_weight = 0;
+        pos.pending_round_id = 0;
+        pos.pending_round_forfeit_bps = 0;
+        pos.last_settled_round_id = round_id;
+        Ok(())
+    }
+
+    /// Mints settled `$SALT` + transfers Motherlode vault rewards to the trader's ATA (-10% refining tax -> Motherlode).
+    pub fn claim_salt(ctx: Context<ClaimSalt>, _market_id: u8) -> Result<()> {
         let cfg = &mut ctx.accounts.config;
         let pos = &mut ctx.accounts.position;
 
         require!(!cfg.paused, SaltError::ProtocolPaused);
-
-        let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
-        update_global_accumulators(cfg, clock.slot, Some(slot_hash));
-
-        if pos.is_open {
-            accrue_open_miner(cfg, pos);
-            let hold_slots = clock.slot.saturating_sub(pos.opened_slot);
-            if hold_slots >= cfg.min_hold_slots {
-                pos.unclaimed_mint_salt = pos
-                    .unclaimed_mint_salt
-                    .saturating_add(pos.round_pending_mint_salt);
-                pos.unclaimed_vault_salt = pos
-                    .unclaimed_vault_salt
-                    .saturating_add(pos.round_pending_vault_salt);
-                pos.round_pending_mint_salt = 0;
-                pos.round_pending_vault_salt = 0;
-            }
-        }
 
         let mint_payout = pos.unclaimed_mint_salt;
         let vault_payout = pos
@@ -593,7 +695,7 @@ pub mod salt_1000x {
             .ok_or(SaltError::MathOverflow)?;
         require!(gross_total > 0, SaltError::NothingToClaim);
 
-        // ORE v3 10% refining fee on claim -> redirected into Motherlode for active miners
+        // ORE v3 10% refining fee on claim -> redirected into Motherlode
         let mint_fee = scale_u64(mint_payout, cfg.refining_fee_bps, BPS_DENOM as u64);
         let mint_net = mint_payout.saturating_sub(mint_fee);
         let vault_fee = scale_u64(vault_payout, cfg.refining_fee_bps, BPS_DENOM as u64);
@@ -651,16 +753,6 @@ pub mod salt_1000x {
         Ok(())
     }
 
-    /// Permissionless 1-in-250 Motherlode round crank.
-    pub fn roll_motherlode(ctx: Context<RollMotherlode>) -> Result<()> {
-        let clock = Clock::get()?;
-        let cfg = &mut ctx.accounts.config;
-        require!(!cfg.paused, SaltError::ProtocolPaused);
-        let slot_hash = read_latest_slot_hash(&ctx.accounts.slot_hashes_sysvar)?;
-        update_global_accumulators(cfg, clock.slot, Some(slot_hash));
-        Ok(())
-    }
-
     /// Permissionless buyback sink: splits purchased `$SALT` 50% burn / 40% Motherlode / 10% ops.
     pub fn deposit_buyback(
         ctx: Context<DepositBuyback>,
@@ -669,11 +761,8 @@ pub mod salt_1000x {
         ops_bps_override: Option<u64>,
     ) -> Result<()> {
         require!(amount_salt > 0, SaltError::InvalidBuybackAmount);
-        let clock = Clock::get()?;
         let cfg = &mut ctx.accounts.config;
         require!(!cfg.paused, SaltError::ProtocolPaused);
-
-        update_global_accumulators(cfg, clock.slot, None);
 
         let burn_bps = burn_bps_override.unwrap_or(cfg.default_burn_bps);
         let ops_bps = ops_bps_override.unwrap_or(cfg.default_ops_bps);
@@ -832,6 +921,35 @@ pub mod salt_1000x {
         Ok(())
     }
 
+    pub fn set_leverage_bounds(
+        ctx: Context<AdminOnly>,
+        min_leverage: u16,
+        max_leverage: u16,
+    ) -> Result<()> {
+        require!(
+            min_leverage >= 1 && min_leverage <= max_leverage && max_leverage <= 1_000,
+            SaltError::InvalidConfigParam
+        );
+        let cfg = &mut ctx.accounts.config;
+        cfg.min_leverage = min_leverage;
+        cfg.max_leverage = max_leverage;
+        Ok(())
+    }
+
+    pub fn update_market_leverage(
+        ctx: Context<AdminMarket>,
+        _market_id: u8,
+        max_leverage: u16,
+    ) -> Result<()> {
+        let cfg = &ctx.accounts.config;
+        require!(
+            max_leverage >= cfg.min_leverage && max_leverage <= cfg.max_leverage,
+            SaltError::InvalidConfigParam
+        );
+        ctx.accounts.market.max_leverage = max_leverage;
+        Ok(())
+    }
+
     pub fn propose_admin(ctx: Context<AdminOnly>, new_admin: Pubkey) -> Result<()> {
         require!(new_admin != Pubkey::default(), SaltError::InvalidConfigParam);
         ctx.accounts.config.pending_admin = new_admin;
@@ -968,7 +1086,7 @@ pub struct WithdrawLp<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(market_id: u8)]
+#[instruction(market_id: u8, round_id: u64)]
 pub struct OpenPosition<'info> {
     #[account(mut)]
     pub owner: Signer<'info>,
@@ -996,6 +1114,14 @@ pub struct OpenPosition<'info> {
         bump
     )]
     pub position: Box<Account<'info, Position>>,
+    #[account(
+        init_if_needed,
+        payer = owner,
+        space = 8 + Round::INIT_SPACE,
+        seeds = [ROUND_SEED, &round_id.to_le_bytes()],
+        bump
+    )]
+    pub round: Box<Account<'info, Round>>,
     #[account(
         mut,
         token::mint = usdc_mint,
@@ -1113,6 +1239,52 @@ pub struct Liquidate<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(round_id: u64)]
+pub struct SettleRound<'info> {
+    #[account(
+        mut,
+        seeds = [CONFIG_SEED],
+        bump = config.bump
+    )]
+    pub config: Box<Account<'info, GlobalConfig>>,
+    #[account(
+        mut,
+        seeds = [ROUND_SEED, &round_id.to_le_bytes()],
+        bump = round.bump
+    )]
+    pub round: Box<Account<'info, Round>>,
+    /// CHECK: Verified against Solana SlotHashes sysvar ID.
+    #[account(address = SLOT_HASHES_SYSVAR_ID @ SaltError::InvalidSlotHashesSysvar)]
+    pub slot_hashes_sysvar: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+#[instruction(market_id: u8, round_id: u64)]
+pub struct SettleMinerRound<'info> {
+    #[account(
+        mut,
+        seeds = [CONFIG_SEED],
+        bump = config.bump
+    )]
+    pub config: Box<Account<'info, GlobalConfig>>,
+    #[account(
+        mut,
+        seeds = [ROUND_SEED, &round_id.to_le_bytes()],
+        bump = round.bump
+    )]
+    pub round: Box<Account<'info, Round>>,
+    #[account(
+        mut,
+        seeds = [POSITION_SEED, position.owner.as_ref(), &[market_id]],
+        bump = position.bump
+    )]
+    pub position: Box<Account<'info, Position>>,
+    /// CHECK: Verified against Solana SlotHashes sysvar ID.
+    #[account(address = SLOT_HASHES_SYSVAR_ID @ SaltError::InvalidSlotHashesSysvar)]
+    pub slot_hashes_sysvar: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
 #[instruction(market_id: u8)]
 pub struct ClaimSalt<'info> {
     #[account(mut)]
@@ -1149,19 +1321,6 @@ pub struct ClaimSalt<'info> {
     pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
-}
-
-#[derive(Accounts)]
-pub struct RollMotherlode<'info> {
-    #[account(
-        mut,
-        seeds = [CONFIG_SEED],
-        bump = config.bump
-    )]
-    pub config: Box<Account<'info, GlobalConfig>>,
-    /// CHECK: Verified against Solana SlotHashes sysvar ID.
-    #[account(address = SLOT_HASHES_SYSVAR_ID @ SaltError::InvalidSlotHashesSysvar)]
-    pub slot_hashes_sysvar: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -1254,6 +1413,24 @@ pub struct AdminOnly<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(market_id: u8)]
+pub struct AdminMarket<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        seeds = [CONFIG_SEED],
+        bump = config.bump,
+        has_one = admin @ SaltError::Unauthorized
+    )]
+    pub config: Box<Account<'info, GlobalConfig>>,
+    #[account(
+        mut,
+        seeds = [MARKET_SEED, &[market_id]],
+        bump = market.bump
+    )]
+    pub market: Box<Account<'info, Market>>,
+}
+
+#[derive(Accounts)]
 pub struct AcceptAdmin<'info> {
     pub pending_admin: Signer<'info>,
     #[account(
@@ -1288,15 +1465,8 @@ fn encode_create_metadata_v3_data(
 }
 
 pub(crate) fn read_latest_slot_hash(slot_hashes_info: &AccountInfo) -> Result<[u8; 32]> {
-    require_keys_eq!(
-        *slot_hashes_info.key,
-        SLOT_HASHES_SYSVAR_ID,
-        SaltError::InvalidSlotHashesSysvar
-    );
     let data = slot_hashes_info.try_borrow_data()?;
     require!(data.len() >= 48, SaltError::InvalidSlotHashesSysvar);
-    let count = u64::from_le_bytes(data[0..8].try_into().unwrap());
-    require!(count >= 1, SaltError::InvalidSlotHashesSysvar);
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&data[16..48]);
     Ok(hash)
@@ -1309,176 +1479,68 @@ fn scale_u64(val: u64, num: u64, den: u64) -> u64 {
     ((val as u128).saturating_mul(num as u128) / (den as u128)) as u64
 }
 
-pub(crate) fn update_global_accumulators(
+pub(crate) fn finalize_round(
     cfg: &mut GlobalConfig,
+    round: &mut Round,
     current_slot: u64,
-    slot_hash: Option<[u8; 32]>,
-) {
-    let dt = current_slot.saturating_sub(cfg.last_emission_slot);
-    if dt > 0 && cfg.total_active_weight > 0 {
-        let remaining_cap = cfg.max_supply.saturating_sub(cfg.total_allocated_salt);
-        let raw_emitted =
-            u64::try_from((dt as u128).saturating_mul(cfg.emission_per_slot as u128))
-                .unwrap_or(u64::MAX)
-                .min(remaining_cap);
+    slot_hash: &[u8; 32],
+) -> Result<()> {
+    require!(!round.settled, SaltError::RoundAlreadySettled);
+    require!(current_slot >= round.end_slot, SaltError::RoundNotEnded);
 
-        if raw_emitted > 0 {
-            let delta = compute_accumulator_delta(raw_emitted, cfg.total_active_weight);
-            if delta > 0 {
-                cfg.acc_emission_per_weight = cfg.acc_emission_per_weight.saturating_add(delta);
-                cfg.total_allocated_salt = cfg.total_allocated_salt.saturating_add(raw_emitted);
+    if round.total_weight > 0 {
+        let cap_before_em = cfg.max_supply.saturating_sub(cfg.total_allocated_salt);
+        let salt_reward = BLOCK_REWARD_SALT.min(cap_before_em);
+        round.salt_reward = salt_reward;
+        cfg.total_allocated_salt = cfg.total_allocated_salt.saturating_add(salt_reward);
+
+        if cfg.motherlode_per_round > 0 {
+            let cap_after_em = cfg.max_supply.saturating_sub(cfg.total_allocated_salt);
+            let ml_add = cfg.motherlode_per_round.min(cap_after_em);
+            if ml_add > 0 {
+                cfg.motherlode_unminted_salt = cfg.motherlode_unminted_salt.saturating_add(ml_add);
+                cfg.total_allocated_salt = cfg.total_allocated_salt.saturating_add(ml_add);
+            }
+        }
+
+        if (cfg.motherlode_unminted_salt > 0 || cfg.motherlode_vault_salt > 0)
+            && is_motherlode_hit(
+                slot_hash,
+                round.round_id,
+                cfg.motherlode_hits,
+                cfg.jackpot_odds_denom,
+            )
+        {
+            let hit_unminted = cfg.motherlode_unminted_salt;
+            let hit_vault = cfg.motherlode_vault_salt;
+            let total_hit = hit_unminted.saturating_add(hit_vault);
+            if total_hit > 0 {
+                round.ml_unminted_payout = hit_unminted;
+                round.ml_vault_payout = hit_vault;
+                cfg.motherlode_unminted_salt = 0;
+                cfg.motherlode_vault_salt = 0;
+                cfg.motherlode_hits = cfg.motherlode_hits.saturating_add(1);
+                cfg.last_jackpot_slot = current_slot;
+                cfg.last_jackpot_amount = total_hit;
+                emit!(MotherlodeHit {
+                    round: round.round_id,
+                    slot: current_slot,
+                    unminted_salt: hit_unminted,
+                    vault_salt: hit_vault,
+                    total_salt: total_hit,
+                    active_weight: round.total_weight,
+                    hit_number: cfg.motherlode_hits,
+                });
             }
         }
     }
-    cfg.last_emission_slot = current_slot;
 
-    let round_slots = cfg.round_slots.max(1);
-    let current_round = current_slot / round_slots;
-    if current_round > cfg.last_rolled_round {
-        if let Some(hash) = slot_hash {
-            let elapsed_rounds = (current_round - cfg.last_rolled_round).min(60);
-            cfg.last_rolled_round = current_round;
-
-            // ORE v3: +0.2 SALT added to Motherlode every active 1-min round
-            if cfg.total_active_weight > 0 && cfg.motherlode_per_round > 0 {
-                let remaining_cap = cfg.max_supply.saturating_sub(cfg.total_allocated_salt);
-                let ml_add =
-                    u64::try_from((elapsed_rounds as u128).saturating_mul(cfg.motherlode_per_round as u128))
-                        .unwrap_or(u64::MAX)
-                        .min(remaining_cap);
-                if ml_add > 0 {
-                    cfg.motherlode_unminted_salt = cfg.motherlode_unminted_salt.saturating_add(ml_add);
-                    cfg.total_allocated_salt = cfg.total_allocated_salt.saturating_add(ml_add);
-                }
-            }
-
-            if cfg.total_active_weight > 0
-                && (cfg.motherlode_unminted_salt > 0 || cfg.motherlode_vault_salt > 0)
-                && is_motherlode_hit(
-                    &hash,
-                    current_round,
-                    cfg.motherlode_hits,
-                    cfg.jackpot_odds_denom,
-                )
-            {
-                let mut hit_unminted = 0u64;
-                let mut hit_vault = 0u64;
-
-                if cfg.motherlode_unminted_salt > 0 {
-                    let du = compute_accumulator_delta(
-                        cfg.motherlode_unminted_salt,
-                        cfg.total_active_weight,
-                    );
-                    if du > 0 {
-                        hit_unminted = cfg.motherlode_unminted_salt;
-                        cfg.motherlode_unminted_salt = 0;
-                        cfg.acc_ml_unminted_per_weight =
-                            cfg.acc_ml_unminted_per_weight.saturating_add(du);
-                    }
-                }
-
-                if cfg.motherlode_vault_salt > 0 {
-                    let dv = compute_accumulator_delta(
-                        cfg.motherlode_vault_salt,
-                        cfg.total_active_weight,
-                    );
-                    if dv > 0 {
-                        hit_vault = cfg.motherlode_vault_salt;
-                        cfg.motherlode_vault_salt = 0;
-                        cfg.acc_ml_vault_per_weight =
-                            cfg.acc_ml_vault_per_weight.saturating_add(dv);
-                    }
-                }
-
-                let total_hit = hit_unminted.saturating_add(hit_vault);
-                if total_hit > 0 {
-                    cfg.motherlode_hits = cfg.motherlode_hits.saturating_add(1);
-                    cfg.last_jackpot_slot = current_slot;
-                    cfg.last_jackpot_amount = total_hit;
-                    emit!(MotherlodeHit {
-                        round: current_round,
-                        slot: current_slot,
-                        unminted_salt: hit_unminted,
-                        vault_salt: hit_vault,
-                        total_salt: total_hit,
-                        active_weight: cfg.total_active_weight,
-                        hit_number: cfg.motherlode_hits,
-                    });
-                }
-            }
-        }
-    }
+    round.settled = true;
+    cfg.last_rolled_round = cfg.last_rolled_round.max(round.round_id);
+    Ok(())
 }
 
-fn accrue_open_miner(cfg: &GlobalConfig, pos: &mut Position) {
-    if pos.mining_weight == 0 {
-        return;
-    }
-    let em = earned_from_accumulator(
-        pos.mining_weight,
-        cfg.acc_emission_per_weight,
-        pos.emission_debt,
-    );
-    let ml_u = earned_from_accumulator(
-        pos.mining_weight,
-        cfg.acc_ml_unminted_per_weight,
-        pos.ml_unminted_debt,
-    );
-    let ml_v = earned_from_accumulator(
-        pos.mining_weight,
-        cfg.acc_ml_vault_per_weight,
-        pos.ml_vault_debt,
-    );
-
-    pos.round_pending_mint_salt = pos
-        .round_pending_mint_salt
-        .saturating_add(em)
-        .saturating_add(ml_u);
-    pos.round_pending_vault_salt = pos
-        .round_pending_vault_salt
-        .saturating_add(ml_v);
-    pos.emission_debt = cfg.acc_emission_per_weight;
-    pos.ml_unminted_debt = cfg.acc_ml_unminted_per_weight;
-    pos.ml_vault_debt = cfg.acc_ml_vault_per_weight;
-}
-
-fn settle_miner_close(
-    cfg: &mut GlobalConfig,
-    market: &mut Market,
-    pos: &mut Position,
-    current_slot: u64,
-    is_liquidation: bool,
-) -> (u64, u64) {
-    accrue_open_miner(cfg, pos);
-
-    let hold_slots = current_slot.saturating_sub(pos.opened_slot);
-    let (vested_m, forfeited_m) = settle_close_salt(
-        pos.round_pending_mint_salt,
-        hold_slots,
-        cfg.min_hold_slots,
-        cfg.early_close_forfeit_bps,
-        is_liquidation,
-    );
-    let (vested_v, forfeited_v) = settle_close_salt(
-        pos.round_pending_vault_salt,
-        hold_slots,
-        cfg.min_hold_slots,
-        cfg.early_close_forfeit_bps,
-        is_liquidation,
-    );
-
-    pos.round_pending_mint_salt = 0;
-    pos.round_pending_vault_salt = 0;
-    pos.unclaimed_mint_salt = pos.unclaimed_mint_salt.saturating_add(vested_m);
-    pos.unclaimed_vault_salt = pos.unclaimed_vault_salt.saturating_add(vested_v);
-    pos.total_forfeited_salt = pos
-        .total_forfeited_salt
-        .saturating_add(forfeited_m)
-        .saturating_add(forfeited_v);
-
-    cfg.motherlode_unminted_salt = cfg.motherlode_unminted_salt.saturating_add(forfeited_m);
-    cfg.motherlode_vault_salt = cfg.motherlode_vault_salt.saturating_add(forfeited_v);
-
+fn release_active_trade_stats(cfg: &mut GlobalConfig, market: &mut Market, pos: &Position) {
     cfg.total_active_weight = cfg.total_active_weight.saturating_sub(pos.mining_weight);
     if pos.is_long {
         market.total_long_oi_usdc = market.total_long_oi_usdc.saturating_sub(pos.notional_usdc);
@@ -1486,14 +1548,9 @@ fn settle_miner_close(
         market.total_short_oi_usdc = market.total_short_oi_usdc.saturating_sub(pos.notional_usdc);
     }
     market.active_positions = market.active_positions.saturating_sub(1);
-
-    (
-        vested_m.saturating_add(vested_v),
-        forfeited_m.saturating_add(forfeited_v),
-    )
 }
 
-fn clear_open_position_fields(pos: &mut Position) {
+fn clear_open_trade_fields(pos: &mut Position) {
     pos.is_open = false;
     pos.leverage = 0;
     pos.margin_usdc = 0;
@@ -1505,9 +1562,6 @@ fn clear_open_position_fields(pos: &mut Position) {
     pos.mining_weight = 0;
     pos.opened_slot = 0;
     pos.opened_ts = 0;
-    pos.emission_debt = 0;
-    pos.ml_unminted_debt = 0;
-    pos.ml_vault_debt = 0;
 }
 
 #[cfg(test)]
@@ -1538,7 +1592,7 @@ mod tests {
             min_margin_usdc: 1_000_000,
             max_margin_usdc: 50_000_000,
             max_profit_mult_bps: 100_000,
-            max_price_age_secs: 30,
+            max_price_age_secs: 180,
             default_burn_bps: 5_000,
             default_ops_bps: 1_000,
             motherlode_per_round: 200_000,
@@ -1563,7 +1617,7 @@ mod tests {
             total_volume_usdc: 0,
             total_trades: 0,
             total_liquidations: 0,
-            min_leverage: 10,
+            min_leverage: 500,
             max_leverage: 1_000,
             paused: false,
             bump: 255,
@@ -1571,31 +1625,47 @@ mod tests {
     }
 
     #[test]
-    fn ore_round_adds_motherlode_only_when_active() {
+    fn discrete_round_finalizes_1_salt_plus_motherlode() {
         let mut cfg = mock_cfg();
-        // Use a hash that does not trigger hit on round 4
         let hash = [42u8; 32];
-        assert!(!is_motherlode_hit(&hash, 4, 0, 250));
+        assert!(!is_motherlode_hit(&hash, 10, 0, 250));
 
-        // Idle (total_active_weight == 0): Motherlode does not inflate
-        update_global_accumulators(&mut cfg, 300, Some(hash));
-        assert_eq!(cfg.last_rolled_round, 2);
-        assert_eq!(cfg.motherlode_unminted_salt, 0);
+        let mut round = Round {
+            round_id: 10,
+            start_slot: 1500,
+            end_slot: 1650,
+            total_weight: 4_000_000,
+            long_weight: 3_000_000,
+            short_weight: 1_000_000,
+            miners_count: 2,
+            salt_reward: 0,
+            ml_unminted_payout: 0,
+            ml_vault_payout: 0,
+            settled: false,
+            bump: 254,
+        };
 
-        // Active miner joins: 2 elapsed rounds -> +0.4 SALT to Motherlode
-        cfg.total_active_weight = 1_000_000_000;
-        update_global_accumulators(&mut cfg, 600, Some(hash));
-        assert_eq!(cfg.last_rolled_round, 4);
-        assert_eq!(cfg.motherlode_unminted_salt, 400_000);
-        assert!(cfg.acc_emission_per_weight > 0);
+        // Cannot settle before end_slot
+        assert!(finalize_round(&mut cfg, &mut round, 1649, &hash).is_err());
+
+        // Settle at end_slot: allocates 1.0 SALT to round + 0.2 SALT to Motherlode
+        finalize_round(&mut cfg, &mut round, 1650, &hash).unwrap();
+        assert!(round.settled);
+        assert_eq!(round.salt_reward, 1_000_000);
+        assert_eq!(cfg.motherlode_unminted_salt, 200_000);
+        assert_eq!(cfg.total_allocated_salt, 1_200_000);
+        assert_eq!(cfg.last_rolled_round, 10);
+
+        // Cannot double-settle
+        assert!(finalize_round(&mut cfg, &mut round, 1651, &hash).is_err());
     }
 
     #[test]
     fn ore_refining_fee_keeps_10_pct_in_motherlode() {
-        let payout = 10_000_000u64; // 10 SALT
+        let payout = 10_000_000u64;
         let fee = scale_u64(payout, 1_000, BPS_DENOM as u64);
         let net = payout - fee;
-        assert_eq!(fee, 1_000_000); // 1 SALT -> Motherlode
-        assert_eq!(net, 9_000_000); // 9 SALT minted
+        assert_eq!(fee, 1_000_000);
+        assert_eq!(net, 9_000_000);
     }
 }

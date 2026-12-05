@@ -1,19 +1,23 @@
 "use client";
 
 import Avatar from "./Avatar";
+import { PYTH_MARKETS } from "@/lib/salt-1000x-tx";
 
 export interface Miner1000xRow {
   owner: string;
+  marketId?: number;
   notionalUsdc: number;
   isLong: boolean;
   leverage: number;
   roundPendingSalt: number;
+  roundSharePct?: number;
+  pendingRoundId?: number;
 }
 
 const DEMO_MINERS = [
-  { who: "7xKpQ2mVd8sLr4TbWn6cYhJ3Fae", tag: "1000x Short · $10k", saltMin: 0.65 },
-  { who: "you", tag: "Active position", saltMin: 0 },
-  { who: "9QeRf5HkTz2wMa7NpXc4vBuLw2", tag: "Busted 500x · kept 100%", saltMin: 0.35 },
+  { who: "7xKpQ2mVd8sLr4TbWn6cYhJ3Fae", tag: "1000x Short · Block #", saltMin: 0.65 },
+  { who: "you", tag: "In this block", saltMin: 0 },
+  { who: "9QeRf5HkTz2wMa7NpXc4vBuLw2", tag: "Busted 500x · keeps 100%", saltMin: 0.35 },
 ];
 
 const shortAddr = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
@@ -24,15 +28,17 @@ export default function SaltMining({
   onChainInitialized,
   currentRound,
   roundSecondsLeft,
+  fightersCount,
+  longWeight,
+  shortWeight,
   miners,
-  active,
-  holdSec,
-  minHoldSec,
-  ratePerMin,
+  inThisRound,
+  enteredRoundId,
+  estSharePct,
+  estBlockSalt,
   levBoost,
   oiBoost,
-  pendingSalt,
-  unclaimedSalt,
+  claimableSalt,
   claimedSalt,
   motherlodeSalt,
   motherlodePerRoundSalt,
@@ -43,7 +49,7 @@ export default function SaltMining({
   totalMintedSalt,
   maxSupplySalt,
   totalBurnedSalt,
-  emissionPerMinSalt,
+  blockRewardSalt,
   canClaim,
   syncing,
   onClaim,
@@ -53,15 +59,17 @@ export default function SaltMining({
   onChainInitialized: boolean;
   currentRound: number;
   roundSecondsLeft: number;
+  fightersCount: number;
+  longWeight: number;
+  shortWeight: number;
   miners: Miner1000xRow[];
-  active: boolean;
-  holdSec: number;
-  minHoldSec: number;
-  ratePerMin: number;
+  inThisRound: boolean;
+  enteredRoundId: number;
+  estSharePct: number;
+  estBlockSalt: number;
   levBoost: number;
   oiBoost: number;
-  pendingSalt: number;
-  unclaimedSalt: number;
+  claimableSalt: number;
   claimedSalt: number;
   motherlodeSalt: number;
   motherlodePerRoundSalt: number;
@@ -72,54 +80,66 @@ export default function SaltMining({
   totalMintedSalt: number;
   maxSupplySalt: number;
   totalBurnedSalt: number;
-  emissionPerMinSalt: number;
+  blockRewardSalt: number;
   canClaim: boolean;
   syncing: boolean;
   onClaim: () => void;
 }) {
   const me = you ?? "Cm34u8TfWq2XnHd5LrVb7KsmMxr";
   const roundPct = Math.min(100, Math.max(0, ((60 - roundSecondsLeft) / 60) * 100));
-  const vested = active && holdSec >= minHoldSec;
   const secStr = String(Math.max(0, Math.min(59, roundSecondsLeft))).padStart(2, "0");
+  const totalSideWeight = longWeight + shortWeight;
+  const longPct = totalSideWeight > 0 ? Math.round((longWeight / totalSideWeight) * 100) : 50;
 
   return (
     <>
-      <section className="round" aria-label="ORE-style Round Mining">
+      <section className="round" aria-label="ORE 1-Minute Block Battle">
         <div className="row">
-          <h2>Round #{currentRound.toLocaleString("en-US")}</h2>
+          <h2>Block #{currentRound.toLocaleString("en-US")}</h2>
           <span className="num">
-            00:{secStr} · {emissionPerMinSalt.toFixed(1)} SALT/m
+            00:{secStr} · {blockRewardSalt.toFixed(1)} SALT prize
           </span>
         </div>
 
-        <div className="bar" aria-hidden title="1-minute ORE round progress">
+        <div className="bar" aria-hidden title="Discrete 1-minute ORE block timer">
           <span style={{ width: `${roundPct}%` }} />
         </div>
 
+        {totalSideWeight > 0 && (
+          <div className="row fine num">
+            <span className="up">Long {longPct}%</span>
+            <span>{fightersCount} {fightersCount === 1 ? "fighter" : "fighters"}</span>
+            <span className="down">Short {100 - longPct}%</span>
+          </div>
+        )}
+
         <dl className="sum">
           <div>
-            <dt>Your round share</dt>
+            <dt>This minute&apos;s block</dt>
             <dd className="num">
-              {active ? `${ratePerMin.toFixed(3)} SALT / min` : "Flat"}
+              {inThisRound
+                ? `In #${enteredRoundId.toLocaleString("en-US")} (${estSharePct.toFixed(1)}%)`
+                : "Not entered yet"}
             </dd>
           </div>
           <div>
-            <dt>Round pending</dt>
-            <dd className="num">{pendingSalt.toFixed(4)} SALT</dd>
+            <dt>Your slice this min</dt>
+            <dd className="num up">
+              {inThisRound ? `~${estBlockSalt.toFixed(4)} SALT` : "0.0000 SALT"}
+            </dd>
           </div>
           <div>
-            <dt>Claimable now ({100 - Math.round(refiningFeeBps / 100)}% net)</dt>
-            <dd className="num">{unclaimedSalt.toFixed(4)} SALT</dd>
+            <dt>Ready to claim ({100 - Math.round(refiningFeeBps / 100)}% net)</dt>
+            <dd className="num">{claimableSalt.toFixed(4)} SALT</dd>
           </div>
           <div>
             <dt>Claimed balance</dt>
             <dd className="num up">{claimedSalt.toFixed(4)} SALT</dd>
           </div>
           <div>
-            <dt>Lev × OI / Vest</dt>
+            <dt>Lev × OI boost</dt>
             <dd className="num">
-              {levBoost.toFixed(2)}x × {oiBoost.toFixed(2)}x ·{" "}
-              {active ? (vested ? "Vested" : `${holdSec}/${minHoldSec}s`) : "—"}
+              {levBoost.toFixed(2)}x × {oiBoost.toFixed(2)}x
             </dd>
           </div>
         </dl>
@@ -133,47 +153,57 @@ export default function SaltMining({
           {syncing
             ? "Claiming…"
             : canClaim
-            ? `Claim ${(unclaimedSalt * (1 - refiningFeeBps / 10_000)).toFixed(3)} SALT`
+            ? `Claim ${(claimableSalt * (1 - refiningFeeBps / 10_000)).toFixed(3)} SALT`
             : `Claim SALT (-${Math.round(refiningFeeBps / 100)}% to ML)`}
         </button>
 
         {mode === "live" && onChainInitialized ? (
           miners.length ? (
             <ul className="miners">
-              {miners.map((m) => (
-                <li key={m.owner}>
-                  <Avatar address={m.owner} />
-                  <div>
-                    <b className="num">
-                      {shortAddr(m.owner)}
-                      {you && m.owner === you ? " (you)" : ""}
-                    </b>
-                    <span className="muted">
-                      {m.leverage}x {m.isLong ? "Long" : "Short"} · $
-                      {m.notionalUsdc.toLocaleString("en-US", {
-                        maximumFractionDigits: 0,
-                      })}
+              {miners.map((m) => {
+                const sym =
+                  m.marketId !== undefined
+                    ? PYTH_MARKETS.find((x) => x.id === m.marketId)?.symbol ?? ""
+                    : "";
+                const inRound = m.pendingRoundId === currentRound;
+                return (
+                  <li key={`${m.owner}-${m.marketId ?? 0}`}>
+                    <Avatar address={m.owner} />
+                    <div>
+                      <b className="num">
+                        {shortAddr(m.owner)}
+                        {you && m.owner === you ? " (you)" : ""}
+                      </b>
+                      <span className="muted">
+                        {inRound
+                          ? `${m.leverage}x ${m.isLong ? "Long" : "Short"} ${sym} · ${
+                              m.roundSharePct?.toFixed(1) ?? "0.0"
+                            }%`
+                          : "Prior block miner"}
+                      </span>
+                    </div>
+                    <span className="num">
+                      {inRound ? `${m.roundPendingSalt.toFixed(3)} SALT` : "Settled"}
                     </span>
-                  </div>
-                  <span className="num">{m.roundPendingSalt.toFixed(3)} SALT</span>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p className="fine">
-              No active miners this round yet. Open 10x–1000x to split{" "}
-              {emissionPerMinSalt.toFixed(1)} SALT/min.
+              No fighters in Block #{currentRound.toLocaleString("en-US")} yet. Open
+              500x–1000x to claim this minute&apos;s {blockRewardSalt.toFixed(1)} SALT block.
             </p>
           )
         ) : mode === "live" ? (
           <p className="fine">
-            Contract deploying — switch to Sim or refresh in a moment.
+            Contract syncing — switch to Sim or refresh in a moment.
           </p>
         ) : (
           <ul className="miners">
             {DEMO_MINERS.map((m) => {
               const who = m.who === "you" ? me : m.who;
-              const minRate = m.who === "you" ? ratePerMin : m.saltMin;
+              const minRate = m.who === "you" ? estBlockSalt : m.saltMin;
               return (
                 <li key={m.who}>
                   <Avatar address={who} />
@@ -184,13 +214,13 @@ export default function SaltMining({
                     </b>
                     <span className="muted">
                       {m.who === "you"
-                        ? active
-                          ? `${holdSec}s open · ${levBoost.toFixed(1)}x lev boost`
-                          : "Flat"
+                        ? inThisRound
+                          ? `Block #${currentRound} · ${estSharePct.toFixed(1)}%`
+                          : "Not entered"
                         : m.tag}
                     </span>
                   </div>
-                  <span className="num">{minRate.toFixed(2)}/m</span>
+                  <span className="num">{minRate.toFixed(2)} SALT</span>
                 </li>
               );
             })}
@@ -232,39 +262,41 @@ export default function SaltMining({
           </div>
         </dl>
         <p className="fine">
-          ORE v3 rules: +{motherlodePerRoundSalt.toFixed(1)} SALT added every
-          1-min round + {Math.round(refiningFeeBps / 100)}% claim refining tax.
-          1-in-{jackpotOddsDenom} blasts 100% to active miners!
+          Discrete 1-min ORE blocks: each position fights for 1.0 SALT in that minute
+          only (+{motherlodePerRoundSalt.toFixed(1)} SALT to Motherlode; 1-in-
+          {jackpotOddsDenom} blasts 100%).
         </p>
       </section>
 
       <section aria-label="Rules">
         <div className="row">
           <h2>Rules</h2>
-          <span className="fine">0% premine · ORE v3</span>
+          <span className="fine">500x–1000x · ORE v3</span>
         </div>
         <dl className="sum">
           <div>
-            <dt>Round emission</dt>
+            <dt>1-min block prize</dt>
             <dd className="num">
-              {emissionPerMinSalt.toFixed(1)} SALT + {motherlodePerRoundSalt.toFixed(1)} ML / min
+              {blockRewardSalt.toFixed(1)} SALT split pro-rata
             </dd>
           </div>
           <div>
-            <dt>Leverage boost</dt>
-            <dd className="num">10x (1x) → 1000x (5x)</dd>
+            <dt>Anti-spam cap</dt>
+            <dd className="num">1 entry / market / min</dd>
           </div>
           <div>
-            <dt>Claim refining tax</dt>
-            <dd className="num">{Math.round(refiningFeeBps / 100)}% → Motherlode</dd>
+            <dt>Leverage &amp; boost</dt>
+            <dd className="num">500x (1x) → 1000x (2x)</dd>
           </div>
           <div>
-            <dt>Early close (&lt;{minHoldSec}s)</dt>
-            <dd className="num down">50% → Motherlode</dd>
+            <dt>Early close / Claim tax</dt>
+            <dd className="num down">
+              50% early · {Math.round(refiningFeeBps / 100)}% claim → ML
+            </dd>
           </div>
           <div>
-            <dt>Liquidated</dt>
-            <dd className="num up">Keep 100% SALT</dd>
+            <dt>Liquidated (0.09% bust)</dt>
+            <dd className="num up">Keep 100% block share</dd>
           </div>
         </dl>
       </section>

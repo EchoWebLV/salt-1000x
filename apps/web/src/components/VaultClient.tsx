@@ -7,6 +7,7 @@ import {
   MAINNET_USDC_MINT,
   buildClaimSaltIx,
   buildDepositLpIx,
+  buildSettleMinerRoundIx,
   getClientRpcUrl,
   withPriorityFee,
 } from "@/lib/salt-1000x-tx";
@@ -15,6 +16,8 @@ import { useSolanaWallet, type WalletProviderId } from "@/lib/wallet";
 type VaultPosition = {
   marketId: number;
   isOpen: boolean;
+  pendingRoundId?: number;
+  needsRoundSettlement?: boolean;
   roundPendingSalt: number;
   unclaimedSalt: number;
   claimableNowSalt?: number;
@@ -144,6 +147,15 @@ export default function VaultClient() {
     setClaimBusy(true);
     setClaimMsg(null);
     try {
+      const settleIxs = (state.userPositions ?? [])
+        .filter((p) => p.needsRoundSettlement && p.pendingRoundId && p.pendingRoundId > 0)
+        .map((p) =>
+          buildSettleMinerRoundIx({
+            owner: wallet.publicKey!,
+            marketId: p.marketId,
+            roundId: p.pendingRoundId!,
+          })
+        );
       const ix = buildClaimSaltIx({
         owner: wallet.publicKey,
         marketId: claimPos.marketId,
@@ -151,7 +163,7 @@ export default function VaultClient() {
         motherlodeVault: new PublicKey(state.config.motherlodeVault),
       });
       const txid = await wallet.signAndSendTransaction(
-        withPriorityFee(new Transaction().add(ix)),
+        withPriorityFee(new Transaction().add(...settleIxs, ix)),
         connection
       );
       setClaimMsg({
@@ -228,8 +240,8 @@ export default function VaultClient() {
           <div>
             <h1>Vault &amp; Refining</h1>
             <p>
-              Back 10x–1000x trader payouts via the counter-party USDC vault or claim
-              your refined $SALT mining rewards.
+              Back 500x–1000x trader payouts via the counter-party USDC vault or claim
+              your refined $SALT block rewards.
             </p>
           </div>
           <span className="pill num">

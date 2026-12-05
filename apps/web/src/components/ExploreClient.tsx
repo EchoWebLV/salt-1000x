@@ -28,9 +28,21 @@ type MinerRow = {
   totalClaimedSalt: number;
 };
 
+type RoundRow = {
+  roundId: number;
+  minersCount: number;
+  totalWeight: number;
+  longWeight: number;
+  shortWeight: number;
+  saltReward: number;
+  motherlodePayout: number;
+  settled: boolean;
+};
+
 type ExploreState = {
   currentRound: number;
   roundSecondsLeft: number;
+  recentRounds?: RoundRow[];
   programId: string;
   config: {
     admin: string;
@@ -153,13 +165,13 @@ export default function ExploreClient() {
           <div>
             <h1>Explore</h1>
             <p>
-              Live Solana Mainnet telemetry, cross-market miner leaderboard, and
-              verified on-chain protocol vaults.
+              Live Solana Mainnet telemetry, discrete 1-minute ORE blocks (500x–1000x),
+              cross-market miner leaderboard, and verified vaults.
             </p>
           </div>
           <span className="pill num">
-            Round #{(state?.currentRound ?? 0).toLocaleString("en-US")} · 00:{secStr} ·{" "}
-            {(cfg?.emissionPerMinSalt ?? 1).toFixed(1)} SALT/min
+            Block #{(state?.currentRound ?? 0).toLocaleString("en-US")} · 00:{secStr} ·{" "}
+            1.0 SALT prize
           </span>
         </div>
 
@@ -204,7 +216,7 @@ export default function ExploreClient() {
         <section className="card" aria-label="Live Markets">
           <div className="row">
             <h2>Pyth Perpetual Markets</h2>
-            <span className="fine">Isolated $1–$50 margin · 10x max payout</span>
+            <span className="fine">500x–1000x isolated · $1–$50 margin · 10x max payout</span>
           </div>
           <div className="scroll">
             <table>
@@ -310,6 +322,61 @@ export default function ExploreClient() {
                         <td className="r num up">{m.totalClaimedSalt.toFixed(4)}</td>
                         <td className="r num">
                           <b>{totalMined.toFixed(4)} SALT</b>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="card" aria-label="Recent 1-Minute Blocks">
+          <div className="row">
+            <h2>Recent 1-Minute Blocks</h2>
+            <span className="fine">1.0 SALT emitted only when fighters enter a round</span>
+          </div>
+          {!state?.recentRounds?.length ? (
+            <p className="fine">No discrete 1-minute block rounds settled yet — open 500x–1000x to start Block #{(state?.currentRound ?? 0).toLocaleString("en-US")}.</p>
+          ) : (
+            <div className="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Block</th>
+                    <th className="r">Fighters</th>
+                    <th className="r">Long / Short</th>
+                    <th className="r">Block Prize</th>
+                    <th className="r">Motherlode</th>
+                    <th className="r">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.recentRounds.map((r) => {
+                    const tot = r.longWeight + r.shortWeight;
+                    const lPct = tot > 0 ? Math.round((r.longWeight / tot) * 100) : 50;
+                    return (
+                      <tr key={r.roundId}>
+                        <td className="num">
+                          <b>#{r.roundId.toLocaleString("en-US")}</b>
+                        </td>
+                        <td className="r num">{r.minersCount}</td>
+                        <td className="r num">
+                          {lPct}% L / {100 - lPct}% S
+                        </td>
+                        <td className="r num">
+                          {(r.settled ? r.saltReward : 1.0).toFixed(2)} SALT
+                        </td>
+                        <td className="r num up">
+                          {r.motherlodePayout > 0
+                            ? `${r.motherlodePayout.toFixed(2)} HIT`
+                            : "+0.20"}
+                        </td>
+                        <td className="r">
+                          <span className={`pill ${r.settled ? "up" : ""}`}>
+                            {r.settled ? "Settled" : "Live"}
+                          </span>
                         </td>
                       </tr>
                     );

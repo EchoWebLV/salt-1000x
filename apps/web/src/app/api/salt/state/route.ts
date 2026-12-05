@@ -378,6 +378,15 @@ export async function GET(req: NextRequest) {
         .filter((p) => p.marketId === marketId)
         .sort((a, b) => b.notionalUsdc - a.notionalUsdc)
         .slice(0, 12),
+      allMiners: [...projectedMiners]
+        .sort(
+          (a, b) =>
+            b.totalClaimedSalt +
+            b.claimableNowSalt +
+            b.roundPendingSalt -
+            (a.totalClaimedSalt + a.claimableNowSalt + a.roundPendingSalt)
+        )
+        .slice(0, 50),
     });
   } catch (err) {
     return NextResponse.json(

@@ -8,7 +8,7 @@ import {
   Transaction,
   type TransactionInstruction,
 } from "@solana/web3.js";
-import Mark from "./Mark";
+import SiteNav from "./SiteNav";
 import TickChart, { type Level } from "./TickChart";
 import SaltMining, { type Miner1000xRow } from "./SaltMining";
 import { pushTick } from "@/lib/phoenix-ticks";
@@ -873,65 +873,66 @@ export default function Salt1000xTrade() {
 
   return (
     <main className="ex">
-      <header className="nav">
-        <Mark />
-        <span className="who">
-          <div className="seg two" role="group" aria-label="Mode">
-            <button
-              type="button"
-              aria-pressed={mode === "live"}
-              onClick={() => setMode("live")}
-            >
-              Live
-            </button>
-            <button
-              type="button"
-              aria-pressed={mode === "sim"}
-              onClick={() => setMode("sim")}
-            >
-              Sim
-            </button>
-          </div>
-          {wallet.publicKey ? (
-            <>
-              <span className="num">
-                ${(saltState?.walletUsdc ?? 0).toFixed(2)} USDC
-              </span>
+      <SiteNav
+        rightSlot={
+          <>
+            <div className="seg two" role="group" aria-label="Mode">
               <button
                 type="button"
-                className="deposit-btn"
-                onClick={() => {
-                  setLpErr(null);
-                  setLpOpen(true);
-                }}
+                aria-pressed={mode === "live"}
+                onClick={() => setMode("live")}
               >
-                + Seed LP
+                Live
               </button>
-              <span className="muted num">
-                {(saltState?.walletSol ?? 0).toFixed(3)} SOL
-              </span>
-              <span className="muted">
-                {shortAddr(wallet.publicKey.toBase58())}
-              </span>
-              <button type="button" className="link" onClick={wallet.disconnect}>
-                Sign out
-              </button>
-            </>
-          ) : (
-            walletButtons.map((w) => (
               <button
-                key={w.id}
                 type="button"
-                className="ghost"
-                disabled={wallet.connecting}
-                onClick={() => wallet.connect(w.id)}
+                aria-pressed={mode === "sim"}
+                onClick={() => setMode("sim")}
               >
-                {w.label}
+                Sim
               </button>
-            ))
-          )}
-        </span>
-      </header>
+            </div>
+            {wallet.publicKey ? (
+              <>
+                <span className="num">
+                  ${(saltState?.walletUsdc ?? 0).toFixed(2)} USDC
+                </span>
+                <button
+                  type="button"
+                  className="deposit-btn"
+                  onClick={() => {
+                    setLpErr(null);
+                    setLpOpen(true);
+                  }}
+                >
+                  + Seed LP
+                </button>
+                <span className="muted num">
+                  {(saltState?.walletSol ?? 0).toFixed(3)} SOL
+                </span>
+                <span className="muted">
+                  {shortAddr(wallet.publicKey.toBase58())}
+                </span>
+                <button type="button" className="link" onClick={wallet.disconnect}>
+                  Sign out
+                </button>
+              </>
+            ) : (
+              walletButtons.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  className="ghost"
+                  disabled={wallet.connecting}
+                  onClick={() => wallet.connect(w.id)}
+                >
+                  {w.label}
+                </button>
+              ))
+            )}
+          </>
+        }
+      />
 
       <section className="market" aria-label="Market">
         <div className="coins" role="group" aria-label="Markets">
